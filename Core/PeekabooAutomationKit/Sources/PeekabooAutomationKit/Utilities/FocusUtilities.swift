@@ -74,6 +74,7 @@ private struct FocusWindowDispatchContext {
     let expectedIdentity: WindowMutationIdentity?
     let dispatchGuard: FocusDispatchGuard?
     let onDispatch: ((FocusDispatchRecord) -> Void)?
+    var isStandaloneFilePanel = false
 }
 
 enum FocusDispatchStage: Equatable, Sendable {
@@ -764,7 +765,8 @@ public final class FocusManagementService {
                 attachedDialog: attached,
                 expectedIdentity: target.identity,
                 dispatchGuard: guardOwnership,
-                onDispatch: onDispatch))
+                onDispatch: onDispatch,
+                isStandaloneFilePanel: attached == nil))
     }
 
     func requireFileDialogWindowFocusWithOwnedLane(
@@ -783,7 +785,8 @@ public final class FocusManagementService {
                 windowID: windowID,
                 timeout: timeout,
                 attachedDialog: nil,
-                expectedIdentity: target.identity)
+                expectedIdentity: target.identity,
+                isStandaloneFilePanel: true)
         } else {
             try await self.requireDialogWindowFocusWithOwnedLane(target: target, dialog: dialog, timeout: timeout)
         }
@@ -804,16 +807,43 @@ public final class FocusManagementService {
               NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
               let focused = self.focusedWindow(for: app, timeout: 0.1),
               focused.pid() == app.processIdentifier,
-              DialogService.sameElement(focused, dialog),
-              DialogService.rawElementPresence(dialog, in: window) == .present
+              DialogService.rawElementPresence(dialog, in: window) == .present,
+              Self.isVerifiedFileDialogDispatchFocus(
+                  isMinimized: window.isMinimized(),
+                  matchesDialog: DialogService.sameElement(focused, dialog),
+                  isFrontmostPanel: DialogService.sameElement(window, dialog) && Self.isFrontmostFilePanel(
+                      target: target.identity,
+                      focusedWindowID: self.windowIdentityService.getWindowID(from: focused, messagingTimeout: 0.1),
+                      windows: BackgroundInputDriver.mouseWindowRouteCandidates(exactWindowID: nil)))
         else { throw FocusError.focusVerificationFailed(windowID) }
         if let field {
             guard let focusedField = self.focusedElement(for: app, timeout: 0.1),
-                  focusedField.pid() == app.processIdentifier,
                   DialogService.sameElement(focusedField, field),
-                  DialogService.rawElementPresence(field, in: dialog) == .present
+                  DialogService.rawElementPresence(field, in: dialog) == .present,
+                  let fieldPID = focusedField.pid(),
+                  fieldPID == app.processIdentifier || Self.isTrustedSystemRemoteViewProcess(pid: fieldPID)
             else { throw FocusError.focusVerificationFailed(windowID) }
         }
+    }
+
+    nonisolated static func isVerifiedFileDialogDispatchFocus(
+        isMinimized: Bool?,
+        matchesDialog: @autoclosure () -> Bool,
+        isFrontmostPanel: @autoclosure () -> Bool) -> Bool
+    {
+        // 最小化後も AX が同じダイアログを返すため、どちらのフォーカス判定よりも先に拒否する。
+        guard isMinimized != true else { return false }
+        return matchesDialog() || isFrontmostPanel()
+    }
+
+    /// ExtensionKit や AppKit が保持中の入力欄だけを別プロセスで提供することがある。
+    nonisolated static func isTrustedSystemRemoteViewProcess(
+        pid: pid_t,
+        executablePath: (pid_t) -> String? = RunningApplicationProcessIdentity.Readers.system.executablePath) -> Bool
+    {
+        guard pid > 0, let path = executablePath(pid), path.hasPrefix("/System/Library/"),
+              !path.contains("..") else { return false }
+        return URL(fileURLWithPath: path, isDirectory: false).standardizedFileURL.path == path
     }
 
     /// Verify an already-focused exact dialog without activating, raising, or changing Spaces.
@@ -1177,6 +1207,7 @@ public final class FocusManagementService {
                             timeout: options.timeout,
                             attachedDialog: context.attachedDialog,
                             expectedIdentity: context.expectedIdentity,
+                            isStandaloneFilePanel: context.isStandaloneFilePanel,
                             recoverNonPositiveFrontmostProcessIdentifier: options
                                 .recoverNonPositiveFrontmostProcessIdentifier)
                     },
@@ -1198,6 +1229,7 @@ public final class FocusManagementService {
         timeout: TimeInterval,
         attachedDialog: AttachedDialogFocusReceipt?,
         expectedIdentity: WindowMutationIdentity? = nil,
+        isStandaloneFilePanel: Bool = false,
         recoverNonPositiveFrontmostProcessIdentifier: Bool = false) async throws
     {
         // The window element's PID stays positive after re-exec. The NSRunningApplication
@@ -1243,6 +1275,16 @@ public final class FocusManagementService {
                 return
             }
 
+            if isStandaloneFilePanel, !isMinimized, let expectedIdentity,
+               frontmostPID == ownerPID, focusedWindow?.pid() == ownerPID,
+               Self.isFrontmostFilePanel(
+                   target: expectedIdentity,
+                   focusedWindowID: focusedWindowID,
+                   windows: BackgroundInputDriver.mouseWindowRouteCandidates(exactWindowID: nil))
+            {
+                return
+            }
+
             if !isMinimized,
                let attachedDialog,
                let focusedWindow,
@@ -1268,6 +1310,24 @@ public final class FocusManagementService {
         }
 
         throw FocusError.focusVerificationTimeout(windowID)
+    }
+
+    /// リモート NSOpenPanel では AX が親窓を返すことがある。対象 PID で先に絞ると
+    /// 別アプリの手前の窓を見落とすため、WindowServer の全体順で先頭を確認する。
+    nonisolated static func isFrontmostFilePanel(
+        target: WindowMutationIdentity,
+        focusedWindowID: CGWindowID?,
+        windows: [BackgroundInputDriver.MouseWindowRouteCandidate]) -> Bool
+    {
+        let modalLevel = Int(CGWindowLevelForKey(.modalPanelWindow))
+        let visible = windows.lazy.filter { $0.isOnScreen && $0.alpha > 0 && (0...modalLevel).contains($0.layer) }
+        guard let focusedWindowID, let first = visible.first,
+              first.windowID != focusedWindowID, Int(first.windowID) == target.windowID,
+              first.processIdentifier == target.ownerProcessIdentifier, first.bounds == target.capturedBounds
+        else { return false }
+        return visible.dropFirst().contains {
+            $0.windowID == focusedWindowID && $0.processIdentifier == target.ownerProcessIdentifier
+        }
     }
 
     nonisolated static func isVerifiedFocus(

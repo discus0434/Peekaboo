@@ -22,17 +22,20 @@ extension DialogService {
         let isFile: Bool
     }
 
-    static func fileDialogPath(_ path: String) -> FileDialogPath {
+    static func fileDialogPath(
+        _ path: String,
+        isFilePackage: (String) -> Bool = { NSWorkspace.shared.isFilePackage(atPath: $0) }) -> FileDialogPath
+    {
         let expandedPath = (path as NSString).expandingTildeInPath
         let url = URL(fileURLWithPath: expandedPath)
         var isDirectory: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: expandedPath, isDirectory: &isDirectory)
-        let hasExtension = !url.pathExtension.isEmpty
+        // NSOpenPanel は .app や .xpc をディレクトリではなく選択対象として扱う。
+        let isFile = exists ? !isDirectory.boolValue || isFilePackage(expandedPath) : !url.pathExtension.isEmpty
         return FileDialogPath(
             expandedPath: expandedPath,
-            directoryPath: (exists && !isDirectory.boolValue) || hasExtension
-                ? url.deletingLastPathComponent().path : expandedPath,
-            isFile: exists ? !isDirectory.boolValue : hasExtension)
+            directoryPath: isFile ? url.deletingLastPathComponent().path : expandedPath,
+            isFile: isFile)
     }
 
     static func fileToSelect(path: String?, filename: String?) -> String? {

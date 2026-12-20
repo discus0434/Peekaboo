@@ -10,6 +10,23 @@ import Testing
 
 @MainActor
 struct DialogServiceGoToFolderTests {
+    @Test(arguments: ["Service.xpc", "Editor.app", "folder", "folder.ext"])
+    func `only file packages select the directory itself as a file`(name: String) throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let item = parent.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: item, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+
+        let package = name == "Service.xpc" || name == "Editor.app"
+        let resolved = DialogService.fileDialogPath(item.path) { path in
+            #expect(path == item.path)
+            return package
+        }
+        #expect(resolved.isFile == package)
+        #expect(resolved.directoryPath == (package ? parent.path : item.path))
+        #expect(DialogService.fileToSelect(path: item.path, filename: nil) == (package ? item.path : nil))
+    }
+
     @Test
     func `missing file focus prevents the opening shortcut`() async throws {
         let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)

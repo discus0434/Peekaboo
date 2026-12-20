@@ -91,6 +91,66 @@ struct FocusUtilitiesTests {
     }
 
     @Test
+    func `minimized file windows refuse dispatch even when AX still reports the dialog focused`() {
+        #expect(!FocusManagementService.isVerifiedFileDialogDispatchFocus(
+            isMinimized: true, matchesDialog: true, isFrontmostPanel: false))
+        #expect(!FocusManagementService.isVerifiedFileDialogDispatchFocus(
+            isMinimized: true, matchesDialog: false, isFrontmostPanel: true))
+        #expect(FocusManagementService.isVerifiedFileDialogDispatchFocus(
+            isMinimized: false, matchesDialog: true, isFrontmostPanel: false))
+        #expect(FocusManagementService.isVerifiedFileDialogDispatchFocus(
+            isMinimized: false, matchesDialog: false, isFrontmostPanel: true))
+    }
+
+    @Test
+    func `remote file panel must lead all visible application windows with the same owner focused behind it`() throws {
+        typealias Window = BackgroundInputDriver.MouseWindowRouteCandidate
+        let target = self.dialogParentIdentity()
+        let bounds = try #require(target.capturedBounds)
+        func window(_ id: CGWindowID, _ layer: Int, pid: pid_t = 4242, alpha: CGFloat = 1) -> Window {
+            Window(windowID: id, processIdentifier: pid, layer: layer, bounds: bounds, alpha: alpha)
+        }
+        func accepts(_ windows: [Window]) -> Bool {
+            FocusManagementService.isFrontmostFilePanel(
+                target: target, focusedWindowID: 175, windows: windows)
+        }
+
+        let panel = window(176, 8)
+        let parent = window(175, 0)
+        #expect(accepts([panel, parent]))
+        #expect(accepts([window(11, 24), window(12, 25), window(13, 8, alpha: 0), panel, parent]))
+        #expect(!accepts([window(177, 8), panel, parent]))
+        #expect(!accepts([window(178, 0, pid: 42), panel, parent]))
+        #expect(!accepts([window(179, 8, pid: 42), panel, parent]))
+        #expect(!accepts([parent, panel]))
+        #expect(!accepts([panel]))
+        #expect(!accepts([window(176, 8, pid: 42), parent]))
+        #expect(!accepts([panel, window(175, 0, pid: 42)]))
+        #expect(!accepts([Window(windowID: 176, processIdentifier: 4242, layer: 8, bounds: .zero), parent]))
+    }
+
+    @Test
+    func `remote file fields require a live process with a normalized system executable path`() {
+        func accepts(_ path: String?) -> Bool {
+            FocusManagementService.isTrustedSystemRemoteViewProcess(pid: 79037) { pid in
+                #expect(pid == 79037)
+                return path
+            }
+        }
+        #expect(accepts("/System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex/Contents/MacOS/Host"))
+        let service = "com.apple.appkit.xpc.openAndSavePanelService"
+        #expect(accepts("/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/" +
+                "\(service).xpc/Contents/MacOS/\(service)"))
+        #expect(!accepts("/Applications/Host.app/Contents/MacOS/Host"))
+        #expect(!accepts("/usr/bin/Host"))
+        #expect(!accepts("/System/LibraryFake/Host"))
+        #expect(!accepts("/System/Library/ExtensionKit/../Host"))
+        #expect(!accepts("/System/Library/./Host"))
+        #expect(!accepts(""))
+        #expect(!accepts(nil))
+    }
+
+    @Test
     func `parent focus cannot satisfy an attached dialog request`() {
         #expect(FocusManagementService.isVerifiedParentWindowFocus(
             targetWindowID: 541,
