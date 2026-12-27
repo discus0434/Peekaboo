@@ -232,6 +232,11 @@ extension DialogService {
         execution: FileExecution?,
         appName: String?) throws -> String?
     {
+        // Molt の分割操作では clickButton が「開く・選択」以外を拒否する。default も
+        // nil で届くが、開くパネルに保存前の文書を求めると AXWindows にないシートで止まる。
+        if FileDialogInput.boundary != nil, execution != nil, options.actionButton == nil {
+            return nil
+        }
         guard options.actionButton == nil || self.isSaveLikeAction(options.actionButton ?? "") else {
             return nil
         }
