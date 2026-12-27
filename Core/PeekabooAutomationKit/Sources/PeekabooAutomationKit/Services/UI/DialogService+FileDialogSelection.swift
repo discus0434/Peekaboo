@@ -90,6 +90,7 @@ extension DialogService {
             buttonText: buttonText,
             allowFallbackToDefaultAction: true,
             allowGlobalFallback: true,
-            execution: execution)
+            execution: execution,
+            selectedFile: selectedFile)
     }
 }

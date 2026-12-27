@@ -23,7 +23,8 @@ extension DialogService {
         buttonText: String,
         allowFallbackToDefaultAction: Bool,
         allowGlobalFallback: Bool = false,
-        execution: FileExecution? = nil) async throws -> DialogActionResult
+        execution: FileExecution? = nil,
+        selectedFile: String? = nil) async throws -> DialogActionResult
     {
         let buttons = try await self.fileDialogControls(in: dialog, execution: execution, role: "AXButton")
         self.logger.debug("Found \(buttons.count) buttons in dialog")
@@ -39,6 +40,26 @@ extension DialogService {
         let identifierAttribute = Attribute<String>("AXIdentifier")
         let resolvedButtonTitle = targetButton.title() ?? buttonText
         let resolvedButtonIdentifier = targetButton.attribute(identifierAttribute)
+
+        if FileDialogInput.boundary != nil, let execution {
+            // 探索や選択反映の待機は済んでいる。表示確認の間に選択やボタンが変われば押さない。
+            try await FileDialogInput.request()
+            _ = try await self.refreshFileExecution(execution)
+            if let selectedFile {
+                let budget = try DialogOperationDeadline.resolve(operationName: "file selection recheck")
+                guard try await self.fileDialogHasSelectedFile(
+                    selectedFile, in: dialog, execution: execution, budget: budget)
+                else { throw DialogError.fileSelectionNotVerified(path: selectedFile) }
+            }
+            let current = try await self.fileDialogControls(in: dialog, execution: execution, role: "AXButton")
+            guard let button = self.resolveButton(
+                in: current, requestedTitle: buttonText, allowFallbackToDefaultAction: allowFallbackToDefaultAction),
+                Self.sameElement(button, targetButton),
+                (button.title() ?? buttonText) == resolvedButtonTitle,
+                button.attribute(identifierAttribute) == resolvedButtonIdentifier,
+                ["開く", "Open", "選択", "Choose"].contains(resolvedButtonTitle)
+            else { throw self.targetUnavailable("Open panel button changed before dispatch.") }
+        }
 
         self.logger.debug("Clicking button: \(resolvedButtonTitle)")
         try self.requireFileExecutionFocus(execution)

@@ -27,6 +27,58 @@ struct DialogServiceGoToFolderTests {
         #expect(DialogService.fileToSelect(path: item.path, filename: nil) == (package ? item.path : nil))
     }
 
+    @MainActor
+    private final class Trace {
+        var events: [String] = []
+    }
+
+    @Test
+    func `each keyboard dispatch is bracketed and sheet discovery runs while released`() async throws {
+        let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)
+        let service = DialogService(syntheticInputDriver: driver)
+        let trace = Trace()
+        let record: FileDialogInput.Boundary = { phase in
+            trace.events.append("\(phase.rawValue):\(driver.events.count)")
+        }
+        try await FileDialogInput.$boundary.withValue(record) {
+            _ = try await service.performGoToFolderKeyboardNavigation(
+                path: "/tmp/target",
+                beforeOpen: { trace.events.append("check panel") },
+                beforeInput: { trace.events.append("check field") },
+                reassertFocus: {
+                    trace.events.append("inspect")
+                    return nil
+                })
+        }
+        #expect(trace.events == [
+            "input:0", "check panel", "released:1", "inspect",
+            "input:1", "check field", "released:2",
+            "input:2", "check field", "released:3",
+            "input:3", "check field", "released:4",
+        ])
+    }
+
+    @Test
+    func `refusal after the first release keeps previous input unsafe to retry`() async throws {
+        let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)
+        let service = DialogService(syntheticInputDriver: driver)
+        let refuseNext: FileDialogInput.Boundary = { phase in
+            if phase == .input, !driver.events.isEmpty {
+                throw Self.focusLost
+            }
+        }
+        do {
+            try await FileDialogInput.$boundary.withValue(refuseNext) {
+                _ = try await service.performGoToFolderKeyboardNavigation(path: "/tmp/target") { nil }
+            }
+            Issue.record("Expected refusal")
+        } catch let failure as DesktopActionFailure {
+            #expect(failure.outcome.retrySafety == .unsafe)
+            #expect(failure.outcome.dispatchState.unitCount?.rawValue == 1)
+        }
+        #expect(driver.events == [.hotkey(keys: ["cmd", "shift", "g"], holdDuration: 0.05)])
+    }
+
     @Test
     func `missing file focus prevents the opening shortcut`() async throws {
         let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)

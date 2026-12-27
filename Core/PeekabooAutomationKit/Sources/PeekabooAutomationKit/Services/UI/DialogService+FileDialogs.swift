@@ -166,6 +166,7 @@ extension DialogService {
                 if let outcome = clickResult.outcome {
                     actionSequence.record(.outcome(outcome))
                 }
+                try await FileDialogInput.release()
                 details["button_clicked"] = clickResult.details["button"] ?? resolvedActionButton
                 if let buttonIdentifier = clickResult.details["button_identifier"] {
                     details["button_identifier"] = buttonIdentifier

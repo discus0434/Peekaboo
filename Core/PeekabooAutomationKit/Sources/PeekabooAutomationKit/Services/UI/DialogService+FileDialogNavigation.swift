@@ -169,8 +169,16 @@ extension DialogService {
 
         var sequence = DesktopActionSequenceAccumulator()
         do {
+            try await FileDialogInput.request()
             try self.requireFileExecutionFocus(execution)
+            if FileDialogInput.boundary != nil {
+                guard let current = findDisclosureCandidate(in: dialog), Self.sameElement(current, disclosure),
+                      (current.title() ?? "").lowercased() == title,
+                      (current.attribute(Attribute<String>("AXDescription")) ?? "").lowercased() == description
+                else { throw self.targetUnavailable("File panel disclosure changed before dispatch.") }
+            }
             try sequence.record(.outcome(self.pressOrClick(disclosure, allowGlobalFallback: true)))
+            try await FileDialogInput.release()
             try await Task.sleep(for: .milliseconds(250))
             return sequence.successResolution().outcome
         } catch {
@@ -249,26 +257,44 @@ extension DialogService {
 
             var method = "path_textfield"
 
+            try await FileDialogInput.request()
+            if FileDialogInput.boundary != nil {
+                guard let current = try await findPathField(in: dialog), Self.sameElement(current, pathField) else {
+                    throw self.targetUnavailable("File panel path field changed before dispatch.")
+                }
+            }
             try self.requireFileExecutionFocus(execution)
             try sequence.record(.outcome(self.focusTextField(pathField)))
+            try await FileDialogInput.release()
+            try await FileDialogInput.request()
+            if FileDialogInput.boundary != nil {
+                try self.requireFileExecutionFocus(execution, field: pathField)
+            }
             if let outcome = try self.setFileDialogValue(requestedDirectory, field: pathField) {
                 sequence.record(.outcome(outcome))
                 // Some NSSavePanel implementations don't update AXValue immediately; commit via Return below.
                 method = "path_textfield_axvalue"
             } else {
+                try await FileDialogInput.release()
+                try await FileDialogInput.request()
                 try self.requireFileExecutionFocus(execution, field: pathField)
                 try sequence.record(.outcome(self.fileDialogGlobalInput(operation: "select the path field") {
                     try self.syntheticInputDriver.hotkey(keys: ["cmd", "a"], holdDuration: 0.05)
                 }))
+                try await FileDialogInput.release()
                 try await Task.sleep(for: .milliseconds(75))
+                try await FileDialogInput.request()
                 try self.requireFileExecutionFocus(execution, field: pathField)
                 try sequence.record(.outcome(self.typeTextValue(requestedDirectory, delay: 5000)))
                 method = "path_textfield_typed"
             }
+            try await FileDialogInput.release()
+            try await FileDialogInput.request()
             try self.requireFileExecutionFocus(execution, field: pathField)
             try sequence.record(.outcome(self.fileDialogGlobalInput(operation: "commit the path field") {
                 try self.syntheticInputDriver.tapKey(.return, modifiers: [])
             }))
+            try await FileDialogInput.release()
             try await Task.sleep(for: .milliseconds(250))
 
             let rawValue = pathField.value() as? String
@@ -401,19 +427,24 @@ extension DialogService {
     {
         var sequence = DesktopActionSequenceAccumulator()
         do {
+            try await FileDialogInput.request()
             try beforeOpen()
             try sequence.record(.outcome(self.fileDialogGlobalInput(operation: "open Go to Folder") {
                 try self.syntheticInputDriver.hotkey(keys: ["cmd", "shift", "g"], holdDuration: 0.05)
             }))
+            try await FileDialogInput.release()
             try await Task.sleep(for: .milliseconds(250))
             if let outcome = try await reassertFocus() {
                 sequence.record(.outcome(outcome))
             }
+            try await FileDialogInput.request()
             try beforeInput()
             try sequence.record(.outcome(self.fileDialogGlobalInput(operation: "select Go to Folder text") {
                 try self.syntheticInputDriver.hotkey(keys: ["cmd", "a"], holdDuration: 0.05)
             }))
+            try await FileDialogInput.release()
             try await Task.sleep(for: .milliseconds(75))
+            try await FileDialogInput.request()
             try beforeInput()
             try sequence.record(.outcome(self.fileDialogGlobalInput(
                 operation: "type the Go to Folder path",
@@ -421,10 +452,13 @@ extension DialogService {
             {
                 try self.syntheticInputDriver.type(path, delayPerCharacter: 0.005)
             }))
+            try await FileDialogInput.release()
+            try await FileDialogInput.request()
             try beforeInput()
             try sequence.record(.outcome(self.fileDialogGlobalInput(operation: "commit Go to Folder") {
                 try self.syntheticInputDriver.tapKey(.return, modifiers: [])
             }))
+            try await FileDialogInput.release()
             guard let outcome = sequence.successResolution().outcome else {
                 throw DesktopActionFailure.indeterminate(
                     evidence: .completionUnknown,

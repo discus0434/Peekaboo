@@ -89,7 +89,8 @@ extension DialogService {
         var sequence = DesktopActionSequenceAccumulator()
         do {
             try Task.checkCancellation()
-            if policy.autoFocus {
+            // Molt が前面化済みの窓だけを使う。再開時の失焦は取り戻さない。
+            if policy.autoFocus, FileDialogInput.boundary == nil {
                 try await self.focusService.focusFileDialogWindowWithOwnedLane(
                     target: resolution.target,
                     window: execution.window,
