@@ -131,6 +131,35 @@ struct AXWindowLookupTests {
         #expect(lookup.additionalWindows(excluding: [42]).isEmpty)
     }
 
+    @Test
+    func `a focused navigation sheet can identify its retained file panel but not another window`() throws {
+        var lookup = self.lookup { element, name in
+            if name == kAXFocusedWindowAttribute {
+                return self.focused
+            }
+            if name == kAXMainWindowAttribute {
+                return self.main
+            }
+            if name == kAXRoleAttribute {
+                return kAXSheetRole as CFString
+            }
+            if name == kAXParentAttribute, CFEqual(element, self.focused) {
+                return self.enumerated
+            }
+            return nil
+        }
+        lookup.windowID = { CFEqual($0, self.enumerated) ? 42 : 99 }
+        #expect(lookup.findWindow(byID: 42) == nil)
+        let panel = try #require(lookup.findWindow(byID: 42, containingSheet: self.focused))
+        #expect(CFEqual(panel, self.enumerated))
+        #expect(lookup.findWindow(byID: 42, containingSheet: self.main) == nil)
+        #expect(lookup.findWindow(byID: 7, containingSheet: self.focused) == nil)
+        lookup.ownerPID = { CFEqual($0, self.enumerated) ? 200 : 100 }
+        #expect(lookup.findWindow(byID: 42, containingSheet: self.focused) == nil)
+        lookup.ownerPID = { CFEqual($0, self.focused) ? 200 : 100 }
+        #expect(lookup.findWindow(byID: 42, containingSheet: self.focused) == nil)
+    }
+
     private func lookup(
         readAttribute: @escaping (AXUIElement, String) -> CFTypeRef?) -> AXWindowLookup
     {

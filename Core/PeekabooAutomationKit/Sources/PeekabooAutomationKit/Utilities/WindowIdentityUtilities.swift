@@ -107,7 +107,8 @@ public final class WindowIdentityService {
     /// process-wide 10-second AX budget (or scan unrelated apps) while holding the Bridge mutation gate.
     func findWindow(
         byID windowID: CGWindowID,
-        messagingTimeout: Float) -> AXWindowHandle?
+        messagingTimeout: Float,
+        containingSheet: Element? = nil) -> AXWindowHandle?
     {
         guard let info = self.exactWindowServerInfo(windowID: windowID),
               let app = NSRunningApplication(processIdentifier: info.ownerPID)
@@ -115,13 +116,15 @@ public final class WindowIdentityService {
             return nil
         }
 
-        return self.findWindow(byID: windowID, in: app, messagingTimeout: messagingTimeout)
+        return self.findWindow(
+            byID: windowID, in: app, messagingTimeout: messagingTimeout, containingSheet: containingSheet)
     }
 
     private func findWindow(
         byID windowID: CGWindowID,
         in app: NSRunningApplication,
-        messagingTimeout: Float) -> AXWindowHandle?
+        messagingTimeout: Float,
+        containingSheet: Element? = nil) -> AXWindowHandle?
     {
         guard let pid = RunningApplicationProcessIdentity.resolve(app) else { return nil }
         let appElement = Element(AXUIElementCreateApplication(pid))
@@ -132,7 +135,11 @@ public final class WindowIdentityService {
             application: appElement.underlyingElement,
             processIdentifier: pid,
             messagingTimeout: { messagingTimeout })
-        guard let window = lookup.findWindow(byID: windowID, among: windows.map(\.underlyingElement)) else {
+        guard let window = lookup.findWindow(
+            byID: windowID,
+            among: windows.map(\.underlyingElement),
+            containingSheet: containingSheet?.underlyingElement)
+        else {
             return nil
         }
         return AXWindowHandle(app: AXApp(app), element: Element(window))

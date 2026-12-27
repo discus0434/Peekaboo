@@ -801,7 +801,10 @@ public final class FocusManagementService {
     {
         let windowID = CGWindowID(target.identity.windowID)
         guard SystemIdentityResolver.validateWindowMutationIdentity(target.identity, expectedBounds: target.bounds),
-              let current = self.windowIdentityService.findWindow(byID: windowID, messagingTimeout: 0.1),
+              let current = self.windowIdentityService.findWindow(
+                  byID: windowID,
+                  messagingTimeout: 0.1,
+                  containingSheet: field == nil ? nil : dialog),
               DialogService.sameElement(current.element, window),
               let app = NSRunningApplication(processIdentifier: target.identity.ownerProcessIdentifier),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,

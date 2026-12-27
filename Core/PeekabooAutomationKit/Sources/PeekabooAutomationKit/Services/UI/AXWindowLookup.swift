@@ -18,7 +18,11 @@ struct AXWindowLookup {
         return AXUIElementGetPid(element, &pid) == .success ? pid : nil
     }
 
-    func findWindow(byID requestedID: CGWindowID, among windows: [AXUIElement] = []) -> AXUIElement? {
+    func findWindow(
+        byID requestedID: CGWindowID,
+        among windows: [AXUIElement] = [],
+        containingSheet: AXUIElement? = nil) -> AXUIElement?
+    {
         guard requestedID > 0 else { return nil }
         for window in windows where self.ownedWindowID(window) == requestedID {
             return window
@@ -29,7 +33,31 @@ struct AXWindowLookup {
             match = window
             return true
         }
-        return match
+        if let match {
+            return match
+        }
+
+        // 「フォルダへ移動」が最前面だと、元の開くパネルは AXWindows・主窓・注目窓の
+        // いずれにも出ない。保持した子シートが今も注目窓のときだけ、直上の親を照合する。
+        guard let containingSheet, let timeout = self.messagingTimeout(),
+              let focused = AXChildWindowMessagingTimeout.perform(on: self.application, timeout: timeout, operation: {
+                  self.readAttribute($0, kAXFocusedWindowAttribute)
+              }),
+              CFEqual(focused, containingSheet), self.ownerPID(containingSheet) == self.processIdentifier,
+              let parent = self.sheetParent(containingSheet), self.ownedWindowID(parent) == requestedID
+        else { return nil }
+        return parent
+    }
+
+    private func sheetParent(_ sheet: AXUIElement) -> AXUIElement? {
+        guard let timeout = self.messagingTimeout() else { return nil }
+        return AXChildWindowMessagingTimeout.perform(on: sheet, timeout: timeout) { element in
+            guard self.readAttribute(element, kAXRoleAttribute) as? String == kAXSheetRole,
+                  let parent = self.readAttribute(element, kAXParentAttribute),
+                  CFGetTypeID(parent) == AXUIElementGetTypeID()
+            else { return nil }
+            return unsafeDowncast(parent, to: AXUIElement.self)
+        }
     }
 
     /// Inventory may enrich only IDs absent from its primary AXWindows descriptors.
