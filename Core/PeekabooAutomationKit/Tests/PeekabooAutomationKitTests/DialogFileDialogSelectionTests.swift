@@ -76,10 +76,9 @@ struct DialogFileDialogSelectionTests {
         let container = Self.element(role: "AXOutline")
         let panel = Self.panel(children: [container])
         let fixture = try SelectionFixture(panel: panel)
-        fixture.selectedItems[container] = [
-            Self.element(role: "AXRow", name: "alpha.txt"),
-            Self.element(role: "AXRow", name: "extra.txt"),
-        ]
+        var target = Self.element(role: "AXRow", name: "alpha.txt")
+        target.attributes?["AXURL"] = .string("file:///files/alpha.txt")
+        fixture.selectedItems[container] = [target, Self.element(role: "AXRow", name: "extra.txt")]
         let split: FileDialogInput.Boundary = { _ in }
         try await FileDialogInput.$boundary.withValue(split) {
             let matches = try await fixture.service().fileDialogHasSelectedFile(
@@ -115,6 +114,61 @@ struct DialogFileDialogSelectionTests {
             let route = try await service.navigateFileDialog(
                 path: directory, filename: nil, in: panel, ensureExpanded: false, appName: nil)
             #expect(route.selectedFile == directory)
+        }
+    }
+
+    @Test
+    func `Split open verifies the directory reached through a symbolic link`() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let target = root.appendingPathComponent("target")
+        let link = root.appendingPathComponent("link")
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        var panel = Self.panel(children: [Self.field(identifier: "Search"), Self.button()])
+        panel.attributes?["AXURL"] = .string(target.resolvingSymlinksInPath().absoluteString)
+        let fixture = try SelectionFixture(panel: panel)
+        let service = fixture.service()
+        let split: FileDialogInput.Boundary = { _ in }
+        try await FileDialogInput.$boundary.withValue(split) {
+            let route = try await service.navigateFileDialog(
+                path: link.path, filename: nil, in: panel, ensureExpanded: false, appName: nil)
+            let expected = try #require(route.selectedFile)
+            // 移動後のリンクの張り替えで、確認対象まで変わってはいけない。
+            try fm.removeItem(at: link)
+            try fm.createSymbolicLink(at: link, withDestinationURL: root)
+            #expect(try await service.fileDialogHasSelectedFile(
+                expected, in: panel, execution: fixture.execution, budget: Self.budget()))
+        }
+    }
+
+    @Test(arguments: ["unchanged", "replace", "add", "clear", "selectInFolder"])
+    func `Split open rejects selection changes during URL lookup`(change: String) async throws {
+        let container = Self.element(role: "AXOutline")
+        var panel = Self.panel(children: [container])
+        panel.attributes?["AXURL"] = .string("file:///files/")
+        let fixture = try SelectionFixture(panel: panel)
+        var row = Self.element(role: "AXRow", name: "alpha.txt")
+        row.attributes?["AXURL"] = .string("file:///files/alpha.txt")
+        let original = [row]
+        let other = Self.element(role: "AXRow", name: "other.txt")
+        let folder = change == "selectInFolder"
+        fixture.selectedItems[container] = folder ? [] : original
+        fixture.onURLRead = {
+            switch change {
+            case "replace", "selectInFolder": fixture.selectedItems[container] = [other]
+            case "add": fixture.selectedItems[container] = original + [other]
+            case "clear": fixture.selectedItems[container] = []
+            default: break
+            }
+        }
+        defer { fixture.onURLRead = nil }
+        let split: FileDialogInput.Boundary = { _ in }
+        try await FileDialogInput.$boundary.withValue(split) {
+            let matches = try await fixture.service().fileDialogHasSelectedFile(
+                folder ? "/files" : "/files/alpha.txt", in: panel, execution: fixture.execution, budget: Self.budget())
+            #expect(matches == (change == "unchanged"))
         }
     }
 
@@ -388,6 +442,7 @@ private final class SelectionFixture {
     let execution: DialogService.FileExecution
     var selectedItems: [Element: [Element]] = [:]
     var deadlines: [ContinuousClock.Instant] = []
+    var onURLRead: (@MainActor () -> Void)?
     var selectAfterReads = 0
     var reads = 0
 
@@ -434,7 +489,9 @@ private final class SelectionFixture {
                 evidence: DialogElementClassifier.evidence(for: element), children: element.children() ?? [])
         }
         readers.selectionURL = { element, _, _ in
-            element.attribute(Attribute<String>("AXURL")).flatMap { URL(string: $0) }
+            let url = element.attribute(Attribute<String>("AXURL")).flatMap { URL(string: $0) }
+            self.onURLRead?()
+            return url
         }
         readers.fileSelection = { element, owner, budget in
             #expect(owner == self.execution.target.identity.processIdentity)
