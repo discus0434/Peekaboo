@@ -26,6 +26,21 @@ extension DialogService {
             return (value, error)
         }
 
+        @MainActor
+        func text(_ element: Element, _ name: String) throws -> String? {
+            let (value, error) = self.read(element, name)
+            return try DialogHierarchyReader.attributeValue(value, error: error)
+        }
+
+        @MainActor
+        func label(_ element: Element) throws -> String {
+            // Molt の openPanel と同じ表示優先順。通信失敗は非提供と違い、下位属性で補わない。
+            let raw = try self.text(element, "AXTitle").flatMap { $0.isEmpty ? nil : $0 }
+                ?? self.text(element, "AXLabel").flatMap { $0.isEmpty ? nil : $0 }
+                ?? self.text(element, "AXValue")
+            return raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+
         var refresh: @MainActor (DialogService, FileExecution) async throws -> Void = { service, execution in
             _ = try await service.refreshFileExecution(execution)
         }
@@ -46,18 +61,10 @@ extension DialogService {
 
         @MainActor
         init?(_ button: Element, access: ButtonAccess) throws {
-            func text(_ name: String) throws -> String? {
-                let (value, error) = access.read(button, name)
-                return try DialogHierarchyReader.attributeValue(value, error: error)
-            }
-            // Molt の openPanel と同じ表示優先順。通信失敗は非提供と違い、下位属性で補わない。
-            let raw = try text("AXTitle").flatMap { $0.isEmpty ? nil : $0 }
-                ?? text("AXLabel").flatMap { $0.isEmpty ? nil : $0 }
-                ?? text("AXValue")
-            guard let title = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  ["開く", "Open", "選択", "Choose"].contains(title) else { return nil }
+            let title = try access.label(button)
+            guard ["開く", "Open", "選択", "Choose"].contains(title) else { return nil }
             self.title = title
-            self.identifier = try text("AXIdentifier")
+            self.identifier = try access.text(button, "AXIdentifier")
         }
     }
 
@@ -77,6 +84,87 @@ extension DialogService {
         }
         guard let match else { throw DialogError.buttonNotFound(requested) }
         return match
+    }
+
+    func withOpenPanelInput(
+        execution: FileExecution?,
+        requested: String,
+        access: ButtonAccess = ButtonAccess(),
+        operation: @MainActor () async throws -> DialogActionResult) async throws -> DialogActionResult
+    {
+        guard let boundary = FileDialogInput.boundary else { return try await operation() }
+        guard let execution else { throw self.targetUnavailable("Open panel target is missing.") }
+        // 通常のファイル操作は保存も扱う。分割操作だけは展開前と各入力の再開時に同じパネルを検査する。
+        try await self.requireOpenPanel(execution, requested: requested, access: access)
+        let checked: FileDialogInput.Boundary = { phase in
+            try await boundary(phase)
+            if phase == .input {
+                try await self.requireOpenPanel(execution, requested: requested, access: access)
+            }
+        }
+        return try await FileDialogInput.$boundary.withValue(checked) { try await operation() }
+    }
+
+    private func requireOpenPanel(_ execution: FileExecution, requested: String, access: ButtonAccess) async throws {
+        let panel = execution.resolution.element
+        let budget = try DialogOperationDeadline.resolve(operationName: "open panel validation")
+        var buttons: [Element] = []
+        var cancelIDs: [String] = []
+        var identified = false
+        var search = false
+        var sidebar = false
+        var pathBar = false
+        _ = try await self.visitFileDialogTree(from: panel, execution: execution, budget: budget) { element, node in
+            let evidence = node.evidence
+            // 階層リーダーは通常のコントロールの識別子とタイトルを省く。
+            let identifier = try (access.text(element, "AXIdentifier") ?? evidence.identifier).lowercased()
+            guard evidence.subrole != "AXSaveDialog", !identifier.contains("nssavepanel"),
+                  !identifier.contains("save-panel"), identifier != "saveasnametextfield"
+            else {
+                throw self.targetUnavailable("Save panel or filename field detected.")
+            }
+            if element == panel {
+                let title = self.normalizedDialogButtonTitle(evidence.title)
+                guard !title.hasPrefix("save"), !title.hasPrefix("export"),
+                      !title.contains("保存"), !title.contains("書き出")
+                else {
+                    throw self.targetUnavailable("Save panel title detected.")
+                }
+                identified = evidence.subrole == "AXOpenDialog" || identifier.contains("nsopenpanel") ||
+                    identifier.contains("open-panel")
+            }
+            if evidence.subrole == "AXSearchField" {
+                search = true
+            }
+            if evidence.role == "AXOutline", identifier.contains("sidebar") {
+                sidebar = true
+            }
+            if identifier.contains("pathbar") || identifier.contains("path-bar") {
+                pathBar = true
+            }
+            if evidence.role == "AXButton" {
+                let label = try access.label(element)
+                guard !["保存", "書き出す", "save", "export", "save as"].contains(self.normalizedDialogButtonTitle(label))
+                else { throw self.targetUnavailable("Save action in file panel.") }
+                if ["Cancel", "キャンセル"].contains(label) {
+                    cancelIDs.append(identifier)
+                }
+                buttons.append(element)
+            } else if ["AXStaticText", "AXTextField", "AXTextArea"].contains(evidence.role) {
+                let label = try access.label(element).lowercased()
+                if let last = label.last, [":", "："].contains(last),
+                   ["名前", "name", "save as"].contains(label.dropLast().trimmingCharacters(in: .whitespaces))
+                {
+                    throw self.targetUnavailable("Save name label detected.")
+                }
+            }
+            return .descend
+        }
+        let (_, action) = try self.openButton(in: buttons, requested: requested, access: access)
+        let nativePair = action.identifier == "OKButton" && cancelIDs == ["cancelbutton"]
+        guard cancelIDs.count == 1, identified || nativePair || (search && sidebar && pathBar) else {
+            throw self.targetUnavailable("Cannot identify an Open panel.")
+        }
     }
 
     func clickButton(

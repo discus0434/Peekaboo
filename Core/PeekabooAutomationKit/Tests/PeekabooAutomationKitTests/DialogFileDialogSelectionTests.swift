@@ -573,7 +573,12 @@ struct DialogFileDialogSelectionTests {
 }
 
 @MainActor
-private final class SelectionFixture {
+final class SelectionFixture {
+    private let driver = SelectionInputDriver()
+    var keyTaps: Int {
+        self.driver.keyTaps
+    }
+
     let execution: DialogService.FileExecution
     var selectedItems: [Element: [Element]] = [:]
     var deadlines: [ContinuousClock.Instant] = []
@@ -650,7 +655,7 @@ private final class SelectionFixture {
                 names: metadata.names,
                 selectedItems: self.reads >= self.selectAfterReads ? self.selectedItems[element] ?? [] : [])
         }
-        return DialogService(syntheticInputDriver: SelectionInputDriver(), discoveryReaders: readers)
+        return DialogService(syntheticInputDriver: self.driver, discoveryReaders: readers)
     }
 }
 
@@ -687,7 +692,11 @@ private final class SelectionInputDriver: SyntheticInputDriving {
         self.typed.append(text)
     }
 
-    func tapKey(_: SpecialKey, modifiers _: CGEventFlags) throws {}
+    var keyTaps = 0
+    func tapKey(_: SpecialKey, modifiers _: CGEventFlags) throws {
+        self.keyTaps += 1
+    }
+
     func hotkey(keys: [String], holdDuration _: TimeInterval) throws {
         self.hotkeys.append(keys)
     }

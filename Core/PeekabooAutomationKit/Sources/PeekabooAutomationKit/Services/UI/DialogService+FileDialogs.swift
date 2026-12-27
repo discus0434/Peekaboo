@@ -50,17 +50,16 @@ extension DialogService {
 
             var actionSequence = DesktopActionSequenceAccumulator()
             var failureTarget: UIAutomationTarget.ExactWindow?
-            do {
-                let saveStartTime = Date()
-                var resolution = if let request {
-                    try await self.resolveFileDialogElementResolution(target: request.target, revalidate: false)
-                } else {
-                    try await self.resolveFileDialogElementResolution(appName: appName)
-                }
-                let execution = try request.map { try FileExecution(request: $0, resolution: resolution) }
+            let resolvedActionButton = self.fileDialogActionButton(options.actionButton)
+            let saveStartTime = Date()
+
+            @MainActor
+            func perform(_ initial: FileDialogElementResolution, execution: FileExecution?) async throws
+                -> DialogActionResult
+            {
+                var resolution = initial
                 let appName = execution.map { "PID:\($0.target.identity.ownerProcessIdentifier)" } ?? appName
                 var retainedTarget = resolution.target
-                failureTarget = retainedTarget
                 var dialog = resolution.element
                 var details = Self.dialogTargetDetails(retainedTarget).merging([
                     "dialog_identifier": resolution.dialogIdentifier,
@@ -75,8 +74,7 @@ extension DialogService {
 
                 if options.ensureExpanded {
                     let expansion = try await self.ensureFileDialogExpandedIfNeeded(
-                        dialog: dialog,
-                        execution: execution)
+                        dialog: dialog, execution: execution)
                     if let outcome = expansion {
                         actionSequence.record(.outcome(outcome))
                     }
@@ -138,10 +136,7 @@ extension DialogService {
                 }
 
                 let priorDocumentPath = try self.priorDocumentPathForFileAction(
-                    options: options,
-                    target: retainedTarget,
-                    execution: execution,
-                    appName: appName)
+                    options: options, target: retainedTarget, execution: execution, appName: appName)
 
                 // Typed execution retains its panel; controls are read afresh and focus/ownership checked at dispatch.
                 // The legacy path has no retained raw panel and must resolve it again.
@@ -155,14 +150,10 @@ extension DialogService {
                 details["dialog_identifier"] = resolution.dialogIdentifier
                 details["found_via"] = resolution.foundVia
 
-                let resolvedActionButton = self.fileDialogActionButton(options.actionButton)
                 let expectedPath = self.expectedSavedPath(path: options.path, filename: options.filename)
                 let priorExpectedFile = expectedPath.flatMap(PreSaveFileSnapshot.capture(atPath:))
                 let clickResult = try await self.confirmFileDialog(
-                    in: dialog,
-                    buttonText: resolvedActionButton,
-                    selectedFile: selectedFile,
-                    execution: execution)
+                    in: dialog, buttonText: resolvedActionButton, selectedFile: selectedFile, execution: execution)
                 if let outcome = clickResult.outcome {
                     actionSequence.record(.outcome(outcome))
                 }
@@ -202,6 +193,19 @@ extension DialogService {
                     actionSequence: actionSequence,
                     target: retainedTarget,
                     execution: execution)
+            }
+
+            do {
+                let resolution = if let request {
+                    try await self.resolveFileDialogElementResolution(target: request.target, revalidate: false)
+                } else {
+                    try await self.resolveFileDialogElementResolution(appName: appName)
+                }
+                let execution = try request.map { try FileExecution(request: $0, resolution: resolution) }
+                failureTarget = resolution.target
+                return try await self.withOpenPanelInput(execution: execution, requested: resolvedActionButton) {
+                    try await perform(resolution, execution: execution)
+                }
             } catch {
                 throw Self.preservingFileDialogFailure(
                     error,
