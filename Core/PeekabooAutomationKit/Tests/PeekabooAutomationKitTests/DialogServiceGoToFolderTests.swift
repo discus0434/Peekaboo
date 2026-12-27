@@ -58,6 +58,45 @@ struct DialogServiceGoToFolderTests {
         ])
     }
 
+    @Test(arguments: ["/tmp/画像 1", "／tmp/画像 1", nil] as [String?])
+    func `only an exact retained path can commit even after the input pause`(observed: String?) async throws {
+        let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)
+        let service = DialogService(syntheticInputDriver: driver)
+        let path = "/tmp/画像 1"
+        let trace = Trace()
+        let field = DialogService.GoToFolderField(write: { value in
+            trace.events.append(value)
+            return .dispatchedUnverified(
+                delivery: .init(mechanism: .accessibilityValue, mode: .background),
+                evidence: .deliveryAccepted,
+                unitCount: .one)
+        }, read: {
+            trace.events.append("read")
+            return observed
+        })
+        let boundary: FileDialogInput.Boundary = { trace.events.append($0.rawValue) }
+        do {
+            try await FileDialogInput.$boundary.withValue(boundary) {
+                _ = try await service.performGoToFolderKeyboardNavigation(
+                    path: path,
+                    beforeInput: { trace.events.append("focus") },
+                    pathField: { field },
+                    reassertFocus: { nil })
+            }
+            #expect(observed == path)
+        } catch let failure as DesktopActionFailure {
+            #expect(observed != path)
+            #expect(failure.outcome.retrySafety == .unsafe)
+        }
+        let open = FailingDialogSyntheticInputDriver.Event.hotkey(keys: ["cmd", "shift", "g"], holdDuration: 0.05)
+        #expect(driver.events == (observed == path ? [open, .tapKey(.return, modifiers: [])] : [open]))
+        var expected = ["input", "released", "input", "focus", path, "released", "input", "focus", "read"]
+        if observed == path {
+            expected.append("released")
+        }
+        #expect(trace.events == expected)
+    }
+
     @Test
     func `refusal after the first release keeps previous input unsafe to retry`() async throws {
         let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)

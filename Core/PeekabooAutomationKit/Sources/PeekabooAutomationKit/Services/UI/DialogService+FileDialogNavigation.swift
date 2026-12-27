@@ -378,6 +378,20 @@ extension DialogService {
                         try self.requireFileNavigationSheet(navigationSheet, execution: execution)
                     }
                 },
+                pathField: {
+                    guard execution != nil else { return nil }
+                    guard let field = navigationSheet?.field, !field.isSecureTextField() else {
+                        throw self.targetUnavailable("Go to Folder has no retained path field.")
+                    }
+                    return GoToFolderField(write: { value in
+                        guard let outcome = try self.setFileDialogValue(value, field: field) else {
+                            throw self.targetUnavailable("Go to Folder cannot accept an exact path assignment.")
+                        }
+                        return outcome
+                    }, read: {
+                        field.rawAttributeValue(named: AXAttributeNames.kAXValueAttribute) as? String
+                    })
+                },
                 reassertFocus: {
                     if let execution {
                         navigationSheet = try await self.resolveFileNavigationSheet(execution)
@@ -419,10 +433,16 @@ extension DialogService {
         throw self.targetUnavailable("Go to Folder did not close after committing the requested path.")
     }
 
+    struct GoToFolderField {
+        let write: @MainActor (String) throws -> DesktopActionOutcome
+        let read: @MainActor () -> String?
+    }
+
     func performGoToFolderKeyboardNavigation(
         path: String,
         beforeOpen: () throws -> Void = {},
         beforeInput: () throws -> Void = {},
+        pathField: () throws -> GoToFolderField? = { nil },
         reassertFocus: () async throws -> DesktopActionOutcome?) async throws -> DesktopActionOutcome
     {
         var sequence = DesktopActionSequenceAccumulator()
@@ -439,22 +459,28 @@ extension DialogService {
             }
             try await FileDialogInput.request()
             try beforeInput()
-            try sequence.record(.outcome(self.fileDialogGlobalInput(operation: "select Go to Folder text") {
-                try self.syntheticInputDriver.hotkey(keys: ["cmd", "a"], holdDuration: 0.05)
-            }))
+            let field = try pathField()
+            if let field {
+                // キー送出では先頭の「/」が別の文字になる実例がある。保持した欄に一括で書き、
+                // 失敗時もキーボードで再送しない。欄を保持しない従来の操作は別経路のままにする。
+                try sequence.record(.outcome(field.write(path)))
+            } else {
+                try sequence.record(.outcome(self.fileDialogGlobalInput(operation: "select Go to Folder text") {
+                    try self.syntheticInputDriver.hotkey(keys: ["cmd", "a"], holdDuration: 0.05)
+                }))
+                try await FileDialogInput.release()
+                try await Task.sleep(for: .milliseconds(75))
+                try await FileDialogInput.request()
+                try beforeInput()
+                try sequence.record(.outcome(self.typeTextValue(path, delay: 5000)))
+            }
             try await FileDialogInput.release()
-            try await Task.sleep(for: .milliseconds(75))
             try await FileDialogInput.request()
             try beforeInput()
-            try sequence.record(.outcome(self.fileDialogGlobalInput(
-                operation: "type the Go to Folder path",
-                unitCount: path.count)
-            {
-                try self.syntheticInputDriver.type(path, delayPerCharacter: 0.005)
-            }))
-            try await FileDialogInput.release()
-            try await FileDialogInput.request()
-            try beforeInput()
+            // 解放中に利用者が編集できる。再開後に実際の値を読み直してから確定する。
+            if let field, field.read() != path {
+                throw self.targetUnavailable("Go to Folder did not retain the requested path.")
+            }
             try sequence.record(.outcome(self.fileDialogGlobalInput(operation: "commit Go to Folder") {
                 try self.syntheticInputDriver.tapKey(.return, modifiers: [])
             }))
