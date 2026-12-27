@@ -504,7 +504,17 @@ private final class PositionalMockElement: AutomationElementRepresenting, @unche
     let isFocusedSettable: Bool
     let isSelectedSettable: Bool
     let isEnabled: Bool
-    let isFocused = false
+    var isFocused: Bool {
+        self.setFocusedValues.last == true
+    }
+
+    var nativeID: CGWindowID?
+    var parentNode: PositionalMockElement?
+    var windowNode: (pid: pid_t, role: String, id: CGWindowID?, parent: (any AutomationElementRepresenting)?)? {
+        guard let role = self.role else { return nil }
+        return (701, role, self.nativeID, self.parentNode)
+    }
+
     let isOffscreen = false
     var anchorPoint: CGPoint? {
         self.frame.map { CGPoint(x: $0.midX, y: $0.midY) }
@@ -576,5 +586,41 @@ private final class PositionalMockElement: AutomationElementRepresenting, @unche
 
     func intAttribute(_ name: String) -> Int? {
         nil
+    }
+}
+
+extension BackgroundInputDriverPositionalTargetTests {
+    @Test(arguments: [false, true])
+    @MainActor
+    func `pixel focus reports the verified outer window through ClickService`(sheet: Bool) async throws {
+        let bounds = CGRect(x: 20, y: 30, width: 200, height: 80)
+        let outer = PositionalMockElement(role: sheet ? "AXSheet" : "AXWindow")
+        outer.nativeID = 71
+        let group = PositionalMockElement(role: sheet ? "AXSplitGroup" : "AXWebArea")
+        group.nativeID = sheet ? 72 : nil
+        group.parentNode = outer
+        let field = PositionalMockElement(role: "AXTextField", frame: bounds, isFocusedSettable: true)
+        field.nativeID = group.nativeID
+        field.parentNode = group
+        let exact = try UIAutomationTarget.ExactWindow(
+            identity: WindowMutationIdentity(
+                windowID: 71,
+                ownerProcessIdentifier: 701,
+                ownerProcessStartIdentity: 7001,
+                capturedBounds: bounds),
+            bounds: bounds)
+        let service = ClickService(
+            exactWindowIdentityValidator: { _, _ in true },
+            exactWindowPixelFocusExecutor: { _, window in
+                try await BackgroundInputDriver.performExactWindowFocusAction(
+                    on: field,
+                    exactWindow: window,
+                    exactWindowIdentityValidator: { _, _ in true })
+            })
+        let result = try await service.focusExactWindowPixelOwned(at: CGPoint(x: 80, y: 60), exactWindow: exact)
+        #expect(result.payload.windowID == 71)
+        outer.nativeID = 73
+        #expect(field.verifiedFocus(in: exact.identity) == nil)
+        #expect(field.setFocusedValues == [true])
     }
 }

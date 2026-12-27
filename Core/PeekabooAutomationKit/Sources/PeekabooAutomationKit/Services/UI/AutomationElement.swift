@@ -38,6 +38,7 @@ protocol AutomationElementRepresenting: Sendable {
     /// Raw accessibility element for callers that must issue AX calls off the main actor
     /// (e.g. non-blocking `AXShowMenu`). In-memory test elements return `nil`.
     var underlyingAXElement: AXUIElement? { get }
+    var windowNode: (pid: pid_t, role: String, id: CGWindowID?, parent: (any AutomationElementRepresenting)?)? { get }
     var focusedElementIdentity: FocusedElementIdentity? { get }
 
     /// Whether the element advertises `actionName`.
@@ -87,6 +88,36 @@ extension AutomationElementRepresenting {
 }
 
 extension AutomationElementRepresenting {
+    var windowNode: (pid: pid_t, role: String, id: CGWindowID?, parent: (any AutomationElementRepresenting)?)? {
+        var pid: pid_t = 0
+        guard let ax = self.underlyingAXElement, AXUIElementGetPid(ax, &pid) == .success,
+              let role = self.role else { return nil }
+        return (pid, role, AXWindowIDResolver.windowID(of: ax), Element(ax).parent().map(AutomationElement.init))
+    }
+
+    func belongsToPinnedWindow(_ target: CGWindowID, owner: pid_t) -> Bool {
+        AXWindowIDResolver.matchesPinnedWindow(
+            self as any AutomationElementRepresenting,
+            target: target,
+            owner: owner) { $0.windowNode }
+    }
+
+    /// Focus can move the field. Re-read membership after dispatch instead of copying the requested ID
+    /// or treating the embedded browser's backing ID as the outer window receipt.
+    func verifiedFocus(in window: WindowMutationIdentity) -> FocusedElementIdentity? {
+        guard let id = CGWindowID(exactly: window.windowID),
+              self.belongsToPinnedWindow(id, owner: window.ownerProcessIdentifier),
+              let role = self.role, let frame = self.frame, !frame.isEmpty,
+              self.focusedState == true else { return nil }
+        return FocusedElementIdentity(
+            processIdentifier: window.ownerProcessIdentifier,
+            windowID: window.windowID,
+            role: role,
+            title: self.stringAttribute(AXAttributeNames.kAXTitleAttribute),
+            identifier: self.identifier,
+            frame: frame)
+    }
+
     var underlyingAXElement: AXUIElement? {
         nil
     }

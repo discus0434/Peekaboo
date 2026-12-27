@@ -178,19 +178,9 @@ enum BackgroundInputDriver {
         owner: pid_t,
         at point: CGPoint) throws
     {
-        guard let axElement = element.underlyingAXElement else {
-            // In-memory test elements carry no AX identity.
-            return
-        }
-        let matches = AXWindowIDResolver.matchesPinnedWindow(Element(axElement), target: targetWindowID, owner: owner) {
-            let ax = $0.underlyingElement
-            var pid: pid_t = 0
-            guard AXUIElementGetPid(ax, &pid) == .success, let role = $0.role() else { return nil }
-            return (pid, role, AXWindowIDResolver.windowID(of: ax), $0.parent())
-        }
-        guard matches else {
+        guard element.belongsToPinnedWindow(targetWindowID, owner: owner) else {
             throw PeekabooError.serviceUnavailable(
-                Self.occludedWindowMessage(at: point, targetWindowID: targetWindowID))
+                occludedWindowMessage(at: point, targetWindowID: targetWindowID))
         }
     }
 
@@ -1496,8 +1486,7 @@ extension BackgroundInputDriver {
         }
 
         let outcome = try await self.performPositionalClickAction(.focus, on: element)
-        guard element.focusedState == true,
-              let focusedElement = element.focusedElementIdentity
+        guard let focusedElement = element.verifiedFocus(in: exactWindow.identity)
         else {
             throw DesktopActionFailure.indeterminate(
                 delivery: outcome.delivery,
