@@ -82,3 +82,40 @@ struct AXWindowIDResolverTests {
         #expect(actualWindowID != 42)
     }
 }
+
+extension AXWindowIDResolverTests {
+    @Test
+    func `an embedded file row belongs to its sheet but not to the document behind it`() {
+        let chain: [(pid_t, String, CGWindowID?)] = [
+            (42, "AXRow", 3308), (42, "AXSplitGroup", 3308), (42, "AXSheet", 3307), (42, "AXWindow", 3185),
+        ]
+        #expect(Self.matches(chain, target: 3307))
+        #expect(!Self.matches(chain, target: 3185))
+    }
+
+    private static func matches(_ chain: [(pid_t, String, CGWindowID?)], target: CGWindowID) -> Bool {
+        AXWindowIDResolver.matchesPinnedWindow(0, target: target, owner: 42) { index in
+            let (pid, role, id) = chain[index]
+            return (pid, role, id, index + 1 < chain.count ? index + 1 : nil)
+        }
+    }
+}
+
+extension AXWindowIDResolverTests {
+    @Test
+    func `web buttons without a native ID require a verified nearest window`() {
+        let web: [(pid_t, String, CGWindowID?)] = [(42, "AXButton", nil), (42, "AXWebArea", nil)]
+        #expect(Self.matches(web + [(42, "AXGroup", 71), (42, "AXWindow", 71)], target: 71))
+        #expect(!Self.matches(web + [(42, "AXWindow", 72), (42, "AXWindow", 71)], target: 71))
+        #expect(!Self.matches(web + [(99, "AXGroup", 71), (42, "AXWindow", 71)], target: 71))
+        #expect(!Self.matches(web, target: 71))
+        #expect(!Self.matches(web + [(42, "AXGroup", 72), (42, "AXWindow", 71)], target: 71))
+        #expect(!Self.matches([(42, "AXButton", 72), (42, "AXSheet", 71)], target: 71))
+        #expect(Self.matches([(42, "AXButton", 71)], target: 71))
+        #expect(!AXWindowIDResolver.matchesPinnedWindow(0, target: 71, owner: 42) { (
+            $0 == 0 ? 42 : 41,
+            "AXGroup",
+            nil,
+            0) })
+    }
+}

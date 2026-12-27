@@ -170,34 +170,26 @@ enum BackgroundInputDriver {
         }
     }
 
+    /// WebKit buttons may not report their own ID. Resolve membership before both click and focus.
+    @MainActor
+    private static func assertBelongsToTargetWindow(
+        _ element: any AutomationElementRepresenting,
+        targetWindowID: CGWindowID,
+        owner: pid_t,
+        at point: CGPoint) throws
+    {
+        guard element.belongsToPinnedWindow(targetWindowID, owner: owner) else {
+            throw PeekabooError.serviceUnavailable(
+                occludedWindowMessage(at: point, targetWindowID: targetWindowID))
+        }
+    }
+
     /// Gathers positional-click candidates for `point`, ordered hit → descendants → ancestors.
     ///
     /// The hit-test element is where macOS says the point lands. Descendants are searched next
     /// because SwiftUI frequently hit-tests to a container whose pressable button is nested inside
     /// it; ancestors are the last resort. All three sets are bounded so a deep tree cannot stall
     /// the click.
-    /// Rejects a resolved element that does not belong to the pinned `targetWindowID`.
-    ///
-    /// `_AXUIElementGetWindow` (via `AXWindowResolver`) returns the element's containing window in
-    /// the same CGWindowID namespace as the pinning selector. A `nil` window id means the element
-    /// exposes no window (or the lookup failed); for a pinned exact-window click that is treated as
-    /// a mismatch so the click is never delivered to an unverified window.
-    @MainActor
-    private static func assertBelongsToTargetWindow(
-        _ element: any AutomationElementRepresenting,
-        targetWindowID: CGWindowID,
-        at point: CGPoint) throws
-    {
-        guard let axElement = element.underlyingAXElement else {
-            // In-memory elements (tests) carry no AX identity and cannot be window-verified.
-            return
-        }
-        guard AXWindowResolver().windowID(from: axElement) == targetWindowID else {
-            throw PeekabooError.serviceUnavailable(
-                Self.occludedWindowMessage(at: point, targetWindowID: targetWindowID))
-        }
-    }
-
     @MainActor
     private static func hitTestCandidates(
         at point: CGPoint,
@@ -1465,7 +1457,11 @@ extension BackgroundInputDriver {
                 message: "Background pixel focus is unavailable at the requested point.",
                 hint: "Target a writable text field or use explicit foreground typing.")
         }
-        try self.assertBelongsToTargetWindow(element, targetWindowID: targetWindowID, at: point)
+        try self.assertBelongsToTargetWindow(
+            element,
+            targetWindowID: targetWindowID,
+            owner: targetProcessIdentifier,
+            at: point)
 
         return try await self.performExactWindowFocusAction(
             on: element,
@@ -1490,8 +1486,7 @@ extension BackgroundInputDriver {
         }
 
         let outcome = try await self.performPositionalClickAction(.focus, on: element)
-        guard element.focusedState == true,
-              let focusedElement = element.focusedElementIdentity
+        guard let focusedElement = element.verifiedFocus(in: exactWindow.identity)
         else {
             throw DesktopActionFailure.indeterminate(
                 delivery: outcome.delivery,
@@ -1640,7 +1635,11 @@ extension BackgroundInputDriver {
                 throw PeekabooError.snapshotStale(
                     "Exact-window background pointer receipt changed before AX dispatch")
             }
-            try self.assertBelongsToTargetWindow(resolved.element, targetWindowID: targetWindowID, at: point)
+            try self.assertBelongsToTargetWindow(
+                resolved.element,
+                targetWindowID: targetWindowID,
+                owner: targetProcessIdentifier,
+                at: point)
         }
 
         return try await self.performPositionalClickAction(
