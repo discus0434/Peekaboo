@@ -39,3 +39,42 @@ enum AXWindowIDResolver {
         return value
     }
 }
+
+extension AXWindowIDResolver {
+    static func matchesPinnedWindow<Node>(
+        _ element: Node,
+        target: CGWindowID,
+        owner: pid_t,
+        read: (Node) -> (pid: pid_t, role: String, id: CGWindowID?, parent: Node?)?) -> Bool
+    {
+        guard owner > 0, target > 0 else { return false }
+        var current = element
+        var contentID: CGWindowID?
+        var embeddedSplit = false
+        // AXParent can cycle. Never cross a second window or continue behind a sheet.
+        for depth in 0..<32 {
+            guard let node = read(current), node.pid == owner else { return false }
+            if depth == 0, node.id == target {
+                return true
+            }
+            switch node.role {
+            case "AXSheet":
+                // Native file panels expose a separate backing ID for the embedded file browser.
+                return node.id == target && (contentID == nil || contentID == target || embeddedSplit)
+            case "AXWindow":
+                return node.id == target && (contentID == nil || contentID == target)
+            case "AXApplication", "AXPopover", "AXDrawer", "AXMenu":
+                return false
+            default:
+                if let id = node.id, id != 0 {
+                    guard contentID == nil || contentID == id else { return false }
+                    contentID = id
+                }
+            }
+            guard let parent = node.parent else { return false }
+            embeddedSplit = node.role == "AXSplitGroup" && node.id == contentID
+            current = parent
+        }
+        return false
+    }
+}
