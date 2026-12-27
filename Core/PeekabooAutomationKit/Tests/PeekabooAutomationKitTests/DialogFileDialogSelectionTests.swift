@@ -108,7 +108,7 @@ struct DialogFileDialogSelectionTests {
         let driver = SelectionInputDriver()
         let panel = Self.panel(children: [Self.field(identifier: "Search"), Self.button()])
         let service = DialogService(syntheticInputDriver: driver)
-        let directory = FileManager.default.temporaryDirectory.path
+        let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
         let split: FileDialogInput.Boundary = { _ in }
         try await FileDialogInput.$boundary.withValue(split) {
             let route = try await service.navigateFileDialog(

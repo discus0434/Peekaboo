@@ -59,12 +59,10 @@ extension DialogService {
         }
     }
 
-    /// 解放中にフォルダや選択数を変えられる。表示名や最初の一致だけで確定しない。
-    private func hasExactSelection(
-        _ path: String,
+    private func selectedFileDialogItems(
         in dialog: Element,
         execution: FileExecution,
-        budget: DialogOperationDeadline) async throws -> Bool
+        budget: DialogOperationDeadline) async throws -> Set<Element>
     {
         var items = Set<Element>()
         _ = try await self.visitFileDialogTree(from: dialog, execution: execution, budget: budget) { element, node in
@@ -83,26 +81,40 @@ extension DialogService {
             }
             return metadata.selectedItems.isEmpty && !metadata.isSelected ? .descend : .skipChildren
         }
+        return items
+    }
+
+    /// 解放中にフォルダや選択数を変えられる。表示名や最初の一致だけで確定しない。
+    private func hasExactSelection(
+        _ path: String,
+        in dialog: Element,
+        execution: FileExecution,
+        budget: DialogOperationDeadline) async throws -> Bool
+    {
+        let items = try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget)
+        guard items.count <= 1 else { return false }
         let owner = execution.target.identity.processIdentity
         let expected = URL(fileURLWithPath: path).standardizedFileURL.path
-        guard let item = items.first else {
-            // フォルダを開いて中の項目を選ばない場合は、パネル自身が示す現在地を確認する。
-            guard !Self.fileDialogPath(path).isFile,
-                  let current = try await self.discoveryReaders.selectionURL(dialog, owner, budget)
-            else { return false }
-            return current.isFileURL && current.standardizedFileURL.path == expected
-        }
-        guard items.count == 1 else { return false }
-        var paths = Set<String>()
-        _ = try await self.visitFileDialogTree(
-            from: item, execution: execution, budget: budget, maximumDepth: 4, allowRootDialog: false)
-        { element, _ in
-            if let url = try await self.discoveryReaders.selectionURL(element, owner, budget), url.isFileURL {
-                paths.insert(url.standardizedFileURL.path)
+        if let item = items.first {
+            var paths = Set<String>()
+            _ = try await self.visitFileDialogTree(
+                from: item, execution: execution, budget: budget, maximumDepth: 4, allowRootDialog: false)
+            { element, _ in
+                if let url = try await self.discoveryReaders.selectionURL(element, owner, budget), url.isFileURL {
+                    paths.insert(url.standardizedFileURL.path)
+                }
+                return .descend
             }
-            return .descend
+            guard paths == [expected] else { return false }
+        } else {
+            // 行未選択でフォルダを開く場合はパネルの現在地を使う。
+            guard !Self.fileDialogPath(path).isFile,
+                  let current = try await self.discoveryReaders.selectionURL(dialog, owner, budget),
+                  current.isFileURL, current.standardizedFileURL.path == expected
+            else { return false }
         }
-        return paths == [expected]
+        // AXURL は選択行とは別の読み取り。途中で行の差し替え・追加・解除があれば押さない。
+        return try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget) == items
     }
 
     func verifyFileSelection(

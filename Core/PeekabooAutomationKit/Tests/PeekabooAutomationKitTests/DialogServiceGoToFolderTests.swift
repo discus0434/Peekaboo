@@ -295,8 +295,9 @@ struct DialogServiceGoToFolderTests {
         let service = DialogService(syntheticInputDriver: driver)
         let dialog = Element(AXUIElementCreateApplication(getpid() + 10000))
 
-        let navigation = try await service.navigateToPath(
-            "/tmp/target",
+        let (navigation, _) = try await service.navigateFileDialog(
+            path: "/tmp/target",
+            filename: nil,
             in: dialog,
             ensureExpanded: false,
             appName: nil)

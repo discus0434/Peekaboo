@@ -77,29 +77,19 @@ extension DialogService {
             return (FileDialogNavigationResult(
                 method: "go_to_folder_file_selection", outcome: outcome, targetDisposition: .unchanged), selectedFile)
         }
-        // 通常の保存操作はファイル名を後で入力する。分割した「開く」はフォルダ指定でも
-        // 確定前に元の指定先と照合できるよう、移動先ディレクトリと区別して保持する。
-        let expected = FileDialogInput.boundary == nil ? nil : (path as NSString).expandingTildeInPath
-        let navigation = try await self.navigateToPath(
-            path, in: dialog, ensureExpanded: ensureExpanded, appName: appName, execution: execution)
-        return (navigation, expected)
-    }
-
-    func navigateToPath(
-        _ filePath: String,
-        in dialog: Element,
-        ensureExpanded: Bool,
-        appName: String?,
-        execution: FileExecution? = nil) async throws -> FileDialogNavigationResult
-    {
-        let directoryPath = Self.fileDialogPath(filePath).directoryPath
-
-        return try await self.navigateToDirectory(
-            directoryPath: directoryPath,
+        // 入力前にリンクを一度だけ解決する。待機中にリンク先が変わっても、確定対象は
+        // 実際に移動に使った場所に固定する。ファイル指定なら親フォルダの一致では足りない。
+        let target = Self.fileDialogPath(path)
+        let requestedDirectory = URL(fileURLWithPath: target.directoryPath).standardizedFileURL
+            .resolvingSymlinksInPath().path
+        let navigation = try await self.navigateToDirectory(
+            requestedDirectory: requestedDirectory,
             in: dialog,
             ensureExpanded: ensureExpanded,
             appName: appName,
             execution: execution)
+        guard FileDialogInput.boundary != nil else { return (navigation, nil) }
+        return (navigation, target.isFile ? target.expandedPath : requestedDirectory)
     }
 
     func ensureDialogFocus(dialog: Element, appName: String?) async throws -> DesktopActionOutcome? {
@@ -191,7 +181,7 @@ extension DialogService {
     }
 
     private func navigateToDirectory(
-        directoryPath: String,
+        requestedDirectory: String,
         in dialog: Element,
         ensureExpanded: Bool,
         appName: String?,
@@ -224,11 +214,6 @@ extension DialogService {
             {
                 sequence.record(.outcome(outcome))
             }
-
-            let requestedDirectory = URL(fileURLWithPath: directoryPath)
-                .standardizedFileURL
-                .resolvingSymlinksInPath()
-                .path
 
             var autoExpandedForNavigation = false
             if pathField == nil, !ensureExpanded {
