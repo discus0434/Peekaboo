@@ -11,21 +11,73 @@ import Testing
 @MainActor
 @Suite("File dialog file selection")
 struct DialogFileDialogSelectionTests {
-    @Test(arguments: ["AXTitle", "AXLabel", "AXValue"])
-    func `Split open checks displayed action and identifier after selection lookup`(source: String) throws {
-        var button = Self.element(role: "AXButton")
-        button.attributes?[source] = .string("Open  ")
-        button.attributes?["AXIdentifier"] = .string("OKButton")
-        let pinned = try #require(DialogService.OpenButton(button))
-        #expect(pinned.title == "Open")
-        #expect(DialogService.OpenButton(button) == pinned)
-        button.attributes?["AXIdentifier"] = .string("CancelButton")
-        #expect(DialogService.OpenButton(button) != pinned)
-        button.attributes?["AXIdentifier"] = .string("OKButton")
-        button.attributes?[source] = .string("Choose")
-        #expect(DialogService.OpenButton(button) != pinned)
-        button.attributes?["AXTitle"] = .string("Save")
-        #expect(DialogService.OpenButton(button) == nil)
+    @Test(
+        arguments: ["AXTitle", "AXLabel", "AXValue", "AXIdentifier"],
+        ["stable", "changed", "error", "explicit", "save"])
+    func `Split open rechecks the action at dispatch`(source: String, change: String) async throws {
+        let open = Self.element(role: "AXButton")
+        let cancel = Self.element(role: "AXButton")
+        var row = Self.element(role: "AXRow", selected: true)
+        row.attributes?["AXURL"] = .string("file:///files/alpha.txt")
+        let panel = Self.panel(children: [open, cancel, row])
+        let fixture = try SelectionFixture(panel: panel)
+        var verifying = false
+        fixture.onURLRead = { verifying = true }
+        var pressed: [Element] = []
+        let access = DialogService.ButtonAccess(
+            read: { element, name in
+                if element == cancel {
+                    return name == "AXLabel" ? ("Cancel" as CFString, .success) : (nil, .attributeUnsupported)
+                }
+                if verifying, change == "save", name == "AXTitle" {
+                    return ("Save" as CFString, .success)
+                }
+                if verifying, name == source {
+                    if change == "error" {
+                        return (nil, .cannotComplete)
+                    }
+                    if change == "changed" {
+                        let replacement = source == "AXIdentifier" ? "CancelButton" : "Choose"
+                        return (replacement as CFString, .success)
+                    }
+                }
+                if name == "AXIdentifier", change != "error", source == "AXIdentifier" {
+                    return ("OKButton" as CFString, .success)
+                }
+                // 読取失敗を非提供として扱うと、下位属性の Open か、元からない識別子で通ってしまう。
+                if (name == source && source != "AXIdentifier") ||
+                    (name == "AXLabel" && source == "AXIdentifier") ||
+                    (change == "error" && name == "AXValue")
+                {
+                    return ("Open  " as CFString, .success)
+                }
+                return (nil, .noValue)
+            },
+            refresh: { _, _ in },
+            focus: { _, _ in },
+            press: { _, button, _ in
+                pressed.append(button)
+                return .confirmedNoChange()
+            })
+        let shouldPress = change == "stable" || change == "explicit"
+        let split: FileDialogInput.Boundary = { _ in }
+        try await FileDialogInput.$boundary.withValue(split) {
+            do {
+                let result = try await fixture.service().clickButton(
+                    in: panel,
+                    buttonText: change == "explicit" ? "Open" : "default",
+                    allowFallbackToDefaultAction: true,
+                    allowGlobalFallback: true,
+                    execution: fixture.execution,
+                    selectedFile: "/files/alpha.txt",
+                    access: access)
+                #expect(result.details["button"] == "Open")
+                #expect(shouldPress)
+            } catch is PeekabooError where change == "error" {
+            } catch is DesktopActionFailure where change == "changed" || change == "save" {}
+        }
+        #expect(verifying)
+        #expect(pressed == (shouldPress ? [open] : []))
     }
 
     @Test

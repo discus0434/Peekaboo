@@ -30,8 +30,10 @@ enum DialogFileSelectionReader {
         budget: DialogOperationDeadline) async throws -> DialogFileSelectionMetadata
     {
         let identity = DialogAXReadIdentity(element: element.underlyingElement)
+        // AX ワーカーは detached なので、呼び出し元の TaskLocal はここで読む。
+        let split = FileDialogInput.boundary != nil
         let raw = try await DialogAXReadRunner.run(owner: owner, budget: budget) {
-            try self.readAttributes(budget: budget) { name in
+            try self.readAttributes(budget: budget, split: split) { name in
                 var value: CFTypeRef?
                 let error = AXUIElementCopyAttributeValue(identity.element, name as CFString, &value)
                 return (value, error)
@@ -64,6 +66,7 @@ enum DialogFileSelectionReader {
 
     static func readAttributes(
         budget: DialogOperationDeadline,
+        split: Bool = FileDialogInput.boundary != nil,
         copyAttribute: (String) -> DialogHierarchyReader.AttributeRead) throws -> RawMetadata
     {
         func read(_ name: String) throws -> DialogHierarchyReader.AttributeRead {
@@ -79,15 +82,21 @@ enum DialogFileSelectionReader {
                 names.append(text)
             }
         }
-        // 読めなかった行を未選択とみなすと、現在のフォルダや複数選択を誤って確定する。
+        func selection<Value>(_ name: String) throws -> Value? {
+            // 期限切れは常に伝播する。非分割の表示名照合では読めた属性だけを使えるが、
+            // 分割では読めない行を未選択とみなすと別の項目まで確定し得る。
+            let result = try read(name)
+            if split {
+                return try DialogHierarchyReader.attributeValue(result.value, error: result.error)
+            }
+            return try? DialogHierarchyReader.attributeValue(result.value, error: result.error)
+        }
         var selectedItems: [DialogAXReadIdentity] = []
         for name in ["AXSelectedChildren", "AXSelectedRows"] {
-            let result = try read(name)
-            let items: [AXUIElement]? = try DialogHierarchyReader.attributeValue(result.value, error: result.error)
+            let items: [AXUIElement]? = try selection(name)
             selectedItems += (items ?? []).map { DialogAXReadIdentity(element: $0) }
         }
-        let result = try read("AXSelected")
-        let selected: Bool? = try DialogHierarchyReader.attributeValue(result.value, error: result.error)
+        let selected: Bool? = try selection("AXSelected")
         return RawMetadata(isSelected: selected == true, names: names, selectedItems: selectedItems)
     }
 

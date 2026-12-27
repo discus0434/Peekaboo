@@ -1,3 +1,4 @@
+import ApplicationServices
 import AXorcist
 import CoreGraphics
 import Foundation
@@ -18,21 +19,64 @@ extension DialogService {
             .lowercased()
     }
 
-    /// Molt の openPanel と同じ優先順で、要求文字列ではなく実際の表示を照合する。
-    struct OpenButton: Equatable {
+    struct ButtonAccess {
+        var read: @MainActor (Element, String) -> DialogHierarchyReader.AttributeRead = { element, name in
+            var value: CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(element.underlyingElement, name as CFString, &value)
+            return (value, error)
+        }
+
+        var refresh: @MainActor (DialogService, FileExecution) async throws -> Void = { service, execution in
+            _ = try await service.refreshFileExecution(execution)
+        }
+
+        var focus: @MainActor (DialogService, FileExecution?) throws -> Void = { service, execution in
+            try service.requireFileExecutionFocus(execution)
+        }
+
+        var press: @MainActor (DialogService, Element, Bool) throws
+            -> DesktopActionOutcome = { service, button, fallback in
+                try service.pressOrClick(button, allowGlobalFallback: fallback)
+            }
+    }
+
+    private struct OpenButton: Equatable {
         let title: String
         let identifier: String?
 
         @MainActor
-        init?(_ button: Element) {
-            let raw = button.title().flatMap { $0.isEmpty ? nil : $0 }
-                ?? button.label().flatMap { $0.isEmpty ? nil : $0 }
-                ?? button.stringValue()
+        init?(_ button: Element, access: ButtonAccess) throws {
+            func text(_ name: String) throws -> String? {
+                let (value, error) = access.read(button, name)
+                return try DialogHierarchyReader.attributeValue(value, error: error)
+            }
+            // Molt の openPanel と同じ表示優先順。通信失敗は非提供と違い、下位属性で補わない。
+            let raw = try text("AXTitle").flatMap { $0.isEmpty ? nil : $0 }
+                ?? text("AXLabel").flatMap { $0.isEmpty ? nil : $0 }
+                ?? text("AXValue")
             guard let title = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
                   ["開く", "Open", "選択", "Choose"].contains(title) else { return nil }
             self.title = title
-            self.identifier = button.attribute(Attribute<String>("AXIdentifier"))
+            self.identifier = try text("AXIdentifier")
         }
+    }
+
+    private func openButton(
+        in buttons: [Element],
+        requested: String,
+        access: ButtonAccess) throws -> (Element, OpenButton)
+    {
+        // 省略も default で届く。AXTitle のない Cancel を位置で選ばず、確認ボタンを一意に絞る。
+        var match: (Element, OpenButton)?
+        for button in buttons {
+            guard let action = try OpenButton(button, access: access) else { continue }
+            guard match == nil, requested == "default" || requested == action.title else {
+                throw self.targetUnavailable("Open panel action is ambiguous or changed.")
+            }
+            match = (button, action)
+        }
+        guard let match else { throw DialogError.buttonNotFound(requested) }
+        return match
     }
 
     func clickButton(
@@ -41,60 +85,57 @@ extension DialogService {
         allowFallbackToDefaultAction: Bool,
         allowGlobalFallback: Bool = false,
         execution: FileExecution? = nil,
-        selectedFile: String? = nil) async throws -> DialogActionResult
+        selectedFile: String? = nil,
+        access: ButtonAccess = ButtonAccess()) async throws -> DialogActionResult
     {
         let buttons = try await self.fileDialogControls(in: dialog, execution: execution, role: "AXButton")
         self.logger.debug("Found \(buttons.count) buttons in dialog")
 
-        guard let targetButton = self.resolveButton(
-            in: buttons,
-            requestedTitle: buttonText,
-            allowFallbackToDefaultAction: allowFallbackToDefaultAction)
-        else {
-            throw DialogError.buttonNotFound(buttonText)
-        }
-
-        let identifierAttribute = Attribute<String>("AXIdentifier")
+        let targetButton: Element
         let resolvedButtonTitle: String
         let resolvedButtonIdentifier: String?
         let expected: OpenButton?
 
         if FileDialogInput.boundary != nil {
-            guard let execution, let selectedFile, let initial = OpenButton(targetButton) else {
+            guard let execution, let selectedFile else {
                 throw self.targetUnavailable("Open panel selection is missing.")
             }
+            let (target, initial) = try self.openButton(in: buttons, requested: buttonText, access: access)
+            targetButton = target
             expected = initial
             resolvedButtonTitle = initial.title
             resolvedButtonIdentifier = initial.identifier
             // 探索や選択反映の待機は済んでいる。表示確認の間に選択やボタンが変われば押さない。
             try await FileDialogInput.request()
-            _ = try await self.refreshFileExecution(execution)
+            try await access.refresh(self, execution)
             let current = try await self.fileDialogControls(in: dialog, execution: execution, role: "AXButton")
-            guard let button = self.resolveButton(
-                in: current, requestedTitle: buttonText, allowFallbackToDefaultAction: allowFallbackToDefaultAction),
-                Self.sameElement(button, targetButton),
-                OpenButton(button) == initial
+            let (button, action) = try self.openButton(in: current, requested: buttonText, access: access)
+            guard Self.sameElement(button, targetButton), action == initial
             else { throw self.targetUnavailable("Open panel button changed before dispatch.") }
             let budget = try DialogOperationDeadline.resolve(operationName: "file selection recheck")
             guard try await self.fileDialogHasSelectedFile(
                 selectedFile, in: dialog, execution: execution, budget: budget)
             else { throw DialogError.fileSelectionNotVerified(path: selectedFile) }
         } else {
+            guard let target = self.resolveButton(
+                in: buttons, requestedTitle: buttonText, allowFallbackToDefaultAction: allowFallbackToDefaultAction)
+            else { throw DialogError.buttonNotFound(buttonText) }
+            targetButton = target
             expected = nil
             resolvedButtonTitle = targetButton.title() ?? buttonText
-            resolvedButtonIdentifier = targetButton.attribute(identifierAttribute)
+            resolvedButtonIdentifier = targetButton.attribute(Attribute<String>("AXIdentifier"))
         }
 
         self.logger.debug("Clicking button: \(resolvedButtonTitle)")
-        try self.requireFileExecutionFocus(execution)
+        try access.focus(self, execution)
         if execution != nil, targetButton.isEnabled() != true {
             throw self.targetUnavailable("The selected file-dialog button is no longer enabled.")
         }
         // 選択の再走査中にも同じ AX 要素の役割が変わり得る。ここから押下まで await しない。
-        if let expected, OpenButton(targetButton) != expected {
+        if let expected, try OpenButton(targetButton, access: access) != expected {
             throw self.targetUnavailable("Open panel button changed during selection verification.")
         }
-        let outcome = try self.pressOrClick(targetButton, allowGlobalFallback: allowGlobalFallback)
+        let outcome = try access.press(self, targetButton, allowGlobalFallback)
 
         var clickDetails: [String: String] = [
             "button": resolvedButtonTitle,
@@ -122,9 +163,6 @@ extension DialogService {
         let identifierAttribute = Attribute<String>("AXIdentifier")
         let normalizedRequested = self.normalizedDialogButtonTitle(requestedTitle)
 
-        if FileDialogInput.boundary != nil, normalizedRequested != "default" {
-            return buttons.first { OpenButton($0)?.title == requestedTitle }
-        }
         if normalizedRequested != "default",
            let match = buttons.first(where: { btn in
                guard let title = btn.title() else { return false }
