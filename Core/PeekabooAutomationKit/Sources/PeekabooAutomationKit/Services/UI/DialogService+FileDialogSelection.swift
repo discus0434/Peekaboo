@@ -107,14 +107,28 @@ extension DialogService {
             }
             guard paths == [expected] else { return false }
         } else {
-            // 行未選択でフォルダを開く場合はパネルの現在地を使う。
             guard !Self.fileDialogPath(path).isFile,
-                  let current = try await self.discoveryReaders.selectionURL(dialog, owner, budget),
-                  current.isFileURL, current.standardizedFileURL.path == expected
+                  try await self.panelLocationMatches(expected, in: dialog, execution: execution, budget: budget)
             else { return false }
         }
-        // AXURL は選択行とは別の読み取り。途中で行の差し替え・追加・解除があれば押さない。
-        return try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget) == items
+        // 空の選択集合はフォルダを移動しても変わらない。再走査後に現在地も照合する。
+        guard try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget) == items
+        else { return false }
+        if !items.isEmpty {
+            return true
+        }
+        return try await self.panelLocationMatches(expected, in: dialog, execution: execution, budget: budget)
+    }
+
+    private func panelLocationMatches(
+        _ expected: String,
+        in dialog: Element,
+        execution: FileExecution,
+        budget: DialogOperationDeadline) async throws -> Bool
+    {
+        let owner = execution.target.identity.processIdentity
+        guard let url = try await self.discoveryReaders.selectionURL(dialog, owner, budget) else { return false }
+        return url.isFileURL && url.standardizedFileURL.path == expected
     }
 
     func verifyFileSelection(

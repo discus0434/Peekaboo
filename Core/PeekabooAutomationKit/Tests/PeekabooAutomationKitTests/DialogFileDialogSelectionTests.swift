@@ -238,6 +238,23 @@ struct DialogFileDialogSelectionTests {
         }
     }
 
+    @Test(arguments: ["file:///files/", "file:///other/files/", "", "https://example.org/files"])
+    func `Split open rechecks the folder after the last empty scan`(last: String) async throws {
+        let panel = Self.panel(children: [])
+        let fixture = try SelectionFixture(panel: panel)
+        var count = 0
+        fixture.folderURL = {
+            count += 1
+            return count == 1 ? URL(fileURLWithPath: "/files") : (last.isEmpty ? nil : URL(string: last))
+        }
+        let split: FileDialogInput.Boundary = { _ in }
+        try await FileDialogInput.$boundary.withValue(split) {
+            let matches = try await fixture.service().fileDialogHasSelectedFile(
+                "/files", in: panel, execution: fixture.execution, budget: Self.budget())
+            #expect(matches == (last == "file:///files/"))
+        }
+    }
+
     @Test(arguments: ["/files", "/other/files", ""])
     func `Split open checks the current directory when no row is selected`(location: String) async throws {
         var panel = Self.panel(children: [])
@@ -508,6 +525,7 @@ private final class SelectionFixture {
     let execution: DialogService.FileExecution
     var selectedItems: [Element: [Element]] = [:]
     var deadlines: [ContinuousClock.Instant] = []
+    var folderURL: (@MainActor () -> URL?)?
     var onURLRead: (@MainActor () -> Void)?
     var selectionRead: ((Element, Int, String) -> DialogHierarchyReader.AttributeRead)?
     var selectAfterReads = 0
@@ -556,6 +574,9 @@ private final class SelectionFixture {
                 evidence: DialogElementClassifier.evidence(for: element), children: element.children() ?? [])
         }
         readers.selectionURL = { element, _, _ in
+            if let folderURL = self.folderURL {
+                return folderURL()
+            }
             let url = element.attribute(Attribute<String>("AXURL")).flatMap { URL(string: $0) }
             self.onURLRead?()
             return url
