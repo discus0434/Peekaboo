@@ -43,6 +43,25 @@ enum DialogFileSelectionReader {
             selectedItems: raw.selectedItems.map { Element($0.element) })
     }
 
+    @MainActor
+    static func selectionURL(
+        _ element: Element,
+        owner: ApplicationProcessIdentity,
+        budget: DialogOperationDeadline) async throws -> URL?
+    {
+        let identity = DialogAXReadIdentity(element: element.underlyingElement)
+        return try await DialogAXReadRunner.run(owner: owner, budget: budget) {
+            var value: CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(identity.element, kAXURLAttribute as CFString, &value)
+            guard error == .success, let value else { return nil }
+            if let url = value as? URL {
+                return url
+            }
+            guard let text = value as? String else { return nil }
+            return text.hasPrefix("/") ? URL(fileURLWithPath: text) : URL(string: text)
+        }
+    }
+
     static func readAttributes(
         budget: DialogOperationDeadline,
         copyAttribute: (String) -> DialogHierarchyReader.AttributeRead) throws -> RawMetadata

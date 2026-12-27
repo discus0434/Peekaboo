@@ -1,4 +1,5 @@
 import ApplicationServices
+import struct AXorcist.Attribute
 import struct AXorcist.Element
 import enum AXorcist.MouseButton
 import enum AXorcist.SpecialKey
@@ -68,6 +69,68 @@ struct DialogFileDialogSelectionTests {
             "/files/alpha.txt", in: panel, execution: fixture.execution, budget: Self.budget()))
         #expect(!fixture.deadlines.isEmpty)
         #expect(fixture.deadlines.allSatisfy { $0 == fixture.deadlines.first })
+    }
+
+    @Test
+    func `Split open refuses an additional selected row even with a matching name`() async throws {
+        let container = Self.element(role: "AXOutline")
+        let panel = Self.panel(children: [container])
+        let fixture = try SelectionFixture(panel: panel)
+        fixture.selectedItems[container] = [
+            Self.element(role: "AXRow", name: "alpha.txt"),
+            Self.element(role: "AXRow", name: "extra.txt"),
+        ]
+        let split: FileDialogInput.Boundary = { _ in }
+        try await FileDialogInput.$boundary.withValue(split) {
+            let matches = try await fixture.service().fileDialogHasSelectedFile(
+                "/files/alpha.txt", in: panel, execution: fixture.execution, budget: Self.budget())
+            #expect(!matches)
+        }
+    }
+
+    @Test(arguments: ["/files/alpha.txt", "/other/alpha.txt", "/files/ALPHA.TXT", ""])
+    func `Split open needs the exact selected URL rather than the basename`(path: String) async throws {
+        var row = Self.element(role: "AXRow", name: "alpha.txt", selected: true)
+        if !path.isEmpty {
+            row.attributes?["AXURL"] = .string(URL(fileURLWithPath: path).absoluteString)
+        }
+        let panel = Self.panel(children: [row])
+        let fixture = try SelectionFixture(panel: panel)
+        let split: FileDialogInput.Boundary = { _ in }
+        try await FileDialogInput.$boundary.withValue(split) {
+            let matches = try await fixture.service().fileDialogHasSelectedFile(
+                "/files/alpha.txt", in: panel, execution: fixture.execution, budget: Self.budget())
+            #expect(matches == (path == "/files/alpha.txt"))
+        }
+    }
+
+    @Test
+    func `Split open retains directory intent through navigation`() async throws {
+        let driver = SelectionInputDriver()
+        let panel = Self.panel(children: [Self.field(identifier: "Search"), Self.button()])
+        let service = DialogService(syntheticInputDriver: driver)
+        let directory = FileManager.default.temporaryDirectory.path
+        let split: FileDialogInput.Boundary = { _ in }
+        try await FileDialogInput.$boundary.withValue(split) {
+            let route = try await service.navigateFileDialog(
+                path: directory, filename: nil, in: panel, ensureExpanded: false, appName: nil)
+            #expect(route.selectedFile == directory)
+        }
+    }
+
+    @Test(arguments: ["/files", "/other/files", ""])
+    func `Split open checks the current directory when no row is selected`(location: String) async throws {
+        var panel = Self.panel(children: [])
+        if !location.isEmpty {
+            panel.attributes?["AXURL"] = .string(URL(fileURLWithPath: location).absoluteString)
+        }
+        let fixture = try SelectionFixture(panel: panel)
+        let split: FileDialogInput.Boundary = { _ in }
+        try await FileDialogInput.$boundary.withValue(split) {
+            let matches = try await fixture.service().fileDialogHasSelectedFile(
+                "/files", in: panel, execution: fixture.execution, budget: Self.budget())
+            #expect(matches == (location == "/files"))
+        }
     }
 
     @Test(arguments: ["Macintosh HD", "files", "other.txt"])
@@ -369,6 +432,9 @@ private final class SelectionFixture {
             self.deadlines.append(budget.deadline)
             return DialogHierarchyNode(
                 evidence: DialogElementClassifier.evidence(for: element), children: element.children() ?? [])
+        }
+        readers.selectionURL = { element, _, _ in
+            element.attribute(Attribute<String>("AXURL")).flatMap { URL(string: $0) }
         }
         readers.fileSelection = { element, owner, budget in
             #expect(owner == self.execution.target.identity.processIdentity)

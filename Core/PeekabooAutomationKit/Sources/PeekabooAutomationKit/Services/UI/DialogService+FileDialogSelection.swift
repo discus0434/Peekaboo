@@ -30,6 +30,10 @@ extension DialogService {
         execution: FileExecution? = nil,
         budget: DialogOperationDeadline) async throws -> Bool
     {
+        if FileDialogInput.boundary != nil {
+            guard let execution else { return false }
+            return try await self.hasExactSelection(path, in: dialog, execution: execution, budget: budget)
+        }
         let names = Self.fileDialogSelectionNames(path: path)
         return try await self.visitFileDialogTree(from: dialog, execution: execution, budget: budget) { element, _ in
             let metadata = try await self.fileSelectionMetadata(element, execution: execution, budget: budget)
@@ -53,6 +57,52 @@ extension DialogService {
             // A container that reports its selection needs no row-by-row walk; large folders must fit the budget.
             return metadata.selectedItems.isEmpty ? .descend : .skipChildren
         }
+    }
+
+    /// 解放中にフォルダや選択数を変えられる。表示名や最初の一致だけで確定しない。
+    private func hasExactSelection(
+        _ path: String,
+        in dialog: Element,
+        execution: FileExecution,
+        budget: DialogOperationDeadline) async throws -> Bool
+    {
+        var items = Set<Element>()
+        _ = try await self.visitFileDialogTree(from: dialog, execution: execution, budget: budget) { element, node in
+            // サイドバーの選択は「開く」で渡される項目ではない。
+            if node.evidence.subrole == "AXSourceList" {
+                return .skipChildren
+            }
+            let metadata = try await self.fileSelectionMetadata(element, execution: execution, budget: budget)
+            // AXSelectedChildren と AXSelectedRows は同一行を返すことがある。
+            items.formUnion(metadata.selectedItems)
+            if metadata.isSelected {
+                items.insert(element)
+            }
+            if items.count > 1 {
+                return .matched
+            }
+            return metadata.selectedItems.isEmpty && !metadata.isSelected ? .descend : .skipChildren
+        }
+        let owner = execution.target.identity.processIdentity
+        let expected = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard let item = items.first else {
+            // フォルダを開いて中の項目を選ばない場合は、パネル自身が示す現在地を確認する。
+            guard !Self.fileDialogPath(path).isFile,
+                  let current = try await self.discoveryReaders.selectionURL(dialog, owner, budget)
+            else { return false }
+            return current.isFileURL && current.standardizedFileURL.path == expected
+        }
+        guard items.count == 1 else { return false }
+        var paths = Set<String>()
+        _ = try await self.visitFileDialogTree(
+            from: item, execution: execution, budget: budget, maximumDepth: 4, allowRootDialog: false)
+        { element, _ in
+            if let url = try await self.discoveryReaders.selectionURL(element, owner, budget), url.isFileURL {
+                paths.insert(url.standardizedFileURL.path)
+            }
+            return .descend
+        }
+        return paths == [expected]
     }
 
     func verifyFileSelection(

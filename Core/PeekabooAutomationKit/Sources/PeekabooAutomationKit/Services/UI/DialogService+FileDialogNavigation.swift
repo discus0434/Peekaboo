@@ -77,8 +77,12 @@ extension DialogService {
             return (FileDialogNavigationResult(
                 method: "go_to_folder_file_selection", outcome: outcome, targetDisposition: .unchanged), selectedFile)
         }
-        return try await (self.navigateToPath(
-            path, in: dialog, ensureExpanded: ensureExpanded, appName: appName, execution: execution), nil)
+        // 通常の保存操作はファイル名を後で入力する。分割した「開く」はフォルダ指定でも
+        // 確定前に元の指定先と照合できるよう、移動先ディレクトリと区別して保持する。
+        let expected = FileDialogInput.boundary == nil ? nil : (path as NSString).expandingTildeInPath
+        let navigation = try await self.navigateToPath(
+            path, in: dialog, ensureExpanded: ensureExpanded, appName: appName, execution: execution)
+        return (navigation, expected)
     }
 
     func navigateToPath(
@@ -288,12 +292,11 @@ extension DialogService {
                 try sequence.record(.outcome(self.typeTextValue(requestedDirectory, delay: 5000)))
                 method = "path_textfield_typed"
             }
-            try await FileDialogInput.release()
-            try await FileDialogInput.request()
-            try self.requireFileExecutionFocus(execution, field: pathField)
-            try sequence.record(.outcome(self.fileDialogGlobalInput(operation: "commit the path field") {
-                try self.syntheticInputDriver.tapKey(.return, modifiers: [])
-            }))
+            let commit = try await self.commitPathTextField(
+                path: requestedDirectory,
+                requireFocus: { try self.requireFileExecutionFocus(execution, field: pathField) },
+                read: { pathField.rawAttributeValue(named: AXAttributeNames.kAXValueAttribute) as? String })
+            sequence.record(.outcome(commit))
             try await FileDialogInput.release()
             try await Task.sleep(for: .milliseconds(250))
 
@@ -335,6 +338,23 @@ extension DialogService {
                 targetDisposition: autoExpandedForNavigation ? .refreshAfterExpansion : .unchanged)
         } catch {
             throw Self.preservingFileDialogFailure(error, after: sequence, target: nil)
+        }
+    }
+
+    func commitPathTextField(
+        path: String,
+        requireFocus: () throws -> Void,
+        read: () -> String?) async throws -> DesktopActionOutcome
+    {
+        try await FileDialogInput.release()
+        try await FileDialogInput.request()
+        try requireFocus()
+        // 解放中は同じ欄のまま編集できる。非分割では Return 後にしか値を公開しないパネルも許容する。
+        if FileDialogInput.boundary != nil, read() != path {
+            throw self.targetUnavailable("PathTextField did not retain the requested path.")
+        }
+        return try self.fileDialogGlobalInput(operation: "commit the path field") {
+            try self.syntheticInputDriver.tapKey(.return, modifiers: [])
         }
     }
 
@@ -459,7 +479,8 @@ extension DialogService {
             }
             try await FileDialogInput.request()
             try beforeInput()
-            let field = try pathField()
+            // 対象指定だけでは分割操作とは限らない。非分割では AXValue が書けない欄もキーで操作する。
+            let field = FileDialogInput.boundary == nil ? nil : try pathField()
             if let field {
                 // キー送出では先頭の「/」が別の文字になる実例がある。保持した欄に一括で書き、
                 // 失敗時もキーボードで再送しない。欄を保持しない従来の操作は別経路のままにする。
