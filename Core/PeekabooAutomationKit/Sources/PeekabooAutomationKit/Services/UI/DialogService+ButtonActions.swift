@@ -20,25 +20,28 @@ extension DialogService {
     }
 
     struct ButtonAccess {
-        var read: @MainActor (Element, String) -> DialogHierarchyReader.AttributeRead = { element, name in
-            var value: CFTypeRef?
-            let error = AXUIElementCopyAttributeValue(element.underlyingElement, name as CFString, &value)
-            return (value, error)
-        }
+        var copy: @Sendable (DialogAXReadIdentity, String) -> DialogHierarchyReader.AttributeRead = PanelAttributes.copy
+        var read: (@MainActor (Element, String) -> DialogHierarchyReader.AttributeRead)?
 
         @MainActor
-        func text(_ element: Element, _ name: String) throws -> String? {
-            let (value, error) = self.read(element, name)
-            return try DialogHierarchyReader.attributeValue(value, error: error)
-        }
-
-        @MainActor
-        func label(_ element: Element) throws -> String {
-            // Molt の openPanel と同じ表示優先順。通信失敗は非提供と違い、下位属性で補わない。
-            let raw = try self.text(element, "AXTitle").flatMap { $0.isEmpty ? nil : $0 }
-                ?? self.text(element, "AXLabel").flatMap { $0.isEmpty ? nil : $0 }
-                ?? self.text(element, "AXValue")
-            return raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        func attributes(
+            _ element: Element,
+            role: String,
+            execution: FileExecution,
+            budget: DialogOperationDeadline) async throws -> PanelAttributes
+        {
+            try budget.check()
+            if let read {
+                return try PanelAttributes(role: role) { read(element, $0) }
+            }
+            let identity = DialogAXReadIdentity(element: element.underlyingElement)
+            let copy = self.copy
+            return try await DialogAXReadRunner.run(owner: execution.target.identity.processIdentity, budget: budget) {
+                try PanelAttributes(role: role) { name in
+                    try budget.check()
+                    return copy(identity, name)
+                }
+            }
         }
 
         var refresh: @MainActor (DialogService, FileExecution) async throws -> Void = { service, execution in
@@ -55,28 +58,21 @@ extension DialogService {
             }
     }
 
-    private struct OpenButton: Equatable {
+    struct OpenButton: Equatable {
         let title: String
         let identifier: String?
 
-        @MainActor
-        init?(_ button: Element, access: ButtonAccess) throws {
-            let title = try access.label(button)
-            guard ["開く", "Open", "選択", "Choose"].contains(title) else { return nil }
-            self.title = title
-            self.identifier = try access.text(button, "AXIdentifier")
+        init?(_ attributes: PanelAttributes) {
+            guard ["開く", "Open", "選択", "Choose"].contains(attributes.label) else { return nil }
+            self.title = attributes.label
+            self.identifier = attributes.identifier
         }
     }
 
-    private func openButton(
-        in buttons: [Element],
-        requested: String,
-        access: ButtonAccess) throws -> (Element, OpenButton)
-    {
-        // 省略も default で届く。AXTitle のない Cancel を位置で選ばず、確認ボタンを一意に絞る。
+    func openButton(in buttons: [(Element, PanelAttributes)], requested: String) throws -> (Element, OpenButton) {
         var match: (Element, OpenButton)?
-        for button in buttons {
-            guard let action = try OpenButton(button, access: access) else { continue }
+        for (button, attributes) in buttons {
+            guard let action = OpenButton(attributes) else { continue }
             guard match == nil, requested == "default" || requested == action.title else {
                 throw self.targetUnavailable("Open panel action is ambiguous or changed.")
             }
@@ -86,85 +82,19 @@ extension DialogService {
         return match
     }
 
-    func withOpenPanelInput(
-        execution: FileExecution?,
+    private func readOpenButton(
+        in buttons: [Element],
         requested: String,
-        access: ButtonAccess = ButtonAccess(),
-        operation: @MainActor () async throws -> DialogActionResult) async throws -> DialogActionResult
+        execution: FileExecution,
+        access: ButtonAccess) async throws -> (Element, OpenButton)
     {
-        guard let boundary = FileDialogInput.boundary else { return try await operation() }
-        guard let execution else { throw self.targetUnavailable("Open panel target is missing.") }
-        // 通常のファイル操作は保存も扱う。分割操作だけは展開前と各入力の再開時に同じパネルを検査する。
-        try await self.requireOpenPanel(execution, requested: requested, access: access)
-        let checked: FileDialogInput.Boundary = { phase in
-            try await boundary(phase)
-            if phase == .input {
-                try await self.requireOpenPanel(execution, requested: requested, access: access)
-            }
+        let budget = try DialogOperationDeadline.resolve(operationName: "open button")
+        var candidates: [(Element, PanelAttributes)] = []
+        for button in buttons {
+            let attributes = try await access.attributes(button, role: "AXButton", execution: execution, budget: budget)
+            candidates.append((button, attributes))
         }
-        return try await FileDialogInput.$boundary.withValue(checked) { try await operation() }
-    }
-
-    private func requireOpenPanel(_ execution: FileExecution, requested: String, access: ButtonAccess) async throws {
-        let panel = execution.resolution.element
-        let budget = try DialogOperationDeadline.resolve(operationName: "open panel validation")
-        var buttons: [Element] = []
-        var cancelIDs: [String] = []
-        var identified = false
-        var search = false
-        var sidebar = false
-        var pathBar = false
-        _ = try await self.visitFileDialogTree(from: panel, execution: execution, budget: budget) { element, node in
-            let evidence = node.evidence
-            // 階層リーダーは通常のコントロールの識別子とタイトルを省く。
-            let identifier = try (access.text(element, "AXIdentifier") ?? evidence.identifier).lowercased()
-            guard evidence.subrole != "AXSaveDialog", !identifier.contains("nssavepanel"),
-                  !identifier.contains("save-panel"), identifier != "saveasnametextfield"
-            else {
-                throw self.targetUnavailable("Save panel or filename field detected.")
-            }
-            if element == panel {
-                let title = self.normalizedDialogButtonTitle(evidence.title)
-                guard !title.hasPrefix("save"), !title.hasPrefix("export"),
-                      !title.contains("保存"), !title.contains("書き出")
-                else {
-                    throw self.targetUnavailable("Save panel title detected.")
-                }
-                identified = evidence.subrole == "AXOpenDialog" || identifier.contains("nsopenpanel") ||
-                    identifier.contains("open-panel")
-            }
-            if evidence.subrole == "AXSearchField" {
-                search = true
-            }
-            if evidence.role == "AXOutline", identifier.contains("sidebar") {
-                sidebar = true
-            }
-            if identifier.contains("pathbar") || identifier.contains("path-bar") {
-                pathBar = true
-            }
-            if evidence.role == "AXButton" {
-                let label = try access.label(element)
-                guard !["保存", "書き出す", "save", "export", "save as"].contains(self.normalizedDialogButtonTitle(label))
-                else { throw self.targetUnavailable("Save action in file panel.") }
-                if ["Cancel", "キャンセル"].contains(label) {
-                    cancelIDs.append(identifier)
-                }
-                buttons.append(element)
-            } else if ["AXStaticText", "AXTextField", "AXTextArea"].contains(evidence.role) {
-                let label = try access.label(element).lowercased()
-                if let last = label.last, [":", "："].contains(last),
-                   ["名前", "name", "save as"].contains(label.dropLast().trimmingCharacters(in: .whitespaces))
-                {
-                    throw self.targetUnavailable("Save name label detected.")
-                }
-            }
-            return .descend
-        }
-        let (_, action) = try self.openButton(in: buttons, requested: requested, access: access)
-        let nativePair = action.identifier == "OKButton" && cancelIDs == ["cancelbutton"]
-        guard cancelIDs.count == 1, identified || nativePair || (search && sidebar && pathBar) else {
-            throw self.targetUnavailable("Cannot identify an Open panel.")
-        }
+        return try self.openButton(in: candidates, requested: requested)
     }
 
     func clickButton(
@@ -174,8 +104,9 @@ extension DialogService {
         allowGlobalFallback: Bool = false,
         execution: FileExecution? = nil,
         selectedFile: String? = nil,
-        access: ButtonAccess = ButtonAccess()) async throws -> DialogActionResult
+        access suppliedAccess: ButtonAccess? = nil) async throws -> DialogActionResult
     {
+        let access = suppliedAccess ?? self.panelIO.buttons
         let buttons = try await self.fileDialogControls(in: dialog, execution: execution, role: "AXButton")
         self.logger.debug("Found \(buttons.count) buttons in dialog")
 
@@ -188,7 +119,8 @@ extension DialogService {
             guard let execution, let selectedFile else {
                 throw self.targetUnavailable("Open panel selection is missing.")
             }
-            let (target, initial) = try self.openButton(in: buttons, requested: buttonText, access: access)
+            let (target, initial) = try await self.readOpenButton(
+                in: buttons, requested: buttonText, execution: execution, access: access)
             targetButton = target
             expected = initial
             resolvedButtonTitle = initial.title
@@ -197,7 +129,8 @@ extension DialogService {
             try await FileDialogInput.request()
             try await access.refresh(self, execution)
             let current = try await self.fileDialogControls(in: dialog, execution: execution, role: "AXButton")
-            let (button, action) = try self.openButton(in: current, requested: buttonText, access: access)
+            let (button, action) = try await self.readOpenButton(
+                in: current, requested: buttonText, execution: execution, access: access)
             guard Self.sameElement(button, targetButton), action == initial
             else { throw self.targetUnavailable("Open panel button changed before dispatch.") }
             let budget = try DialogOperationDeadline.resolve(operationName: "file selection recheck")
@@ -220,8 +153,15 @@ extension DialogService {
             throw self.targetUnavailable("The selected file-dialog button is no longer enabled.")
         }
         // 選択の再走査中にも同じ AX 要素の役割が変わり得る。ここから押下まで await しない。
-        if let expected, try OpenButton(targetButton, access: access) != expected {
-            throw self.targetUnavailable("Open panel button changed during selection verification.")
+        if let expected {
+            let identity = DialogAXReadIdentity(element: targetButton.underlyingElement)
+            let attributes = try PanelAttributes(role: "AXButton") { name in
+                access.read?(targetButton, name) ?? access.copy(identity, name)
+            }
+            guard OpenButton(attributes) == expected else {
+                throw self.targetUnavailable("Open panel button changed during selection verification.")
+            }
+            try DialogOperationDeadline.current?.check()
         }
         let outcome = try access.press(self, targetButton, allowGlobalFallback)
 

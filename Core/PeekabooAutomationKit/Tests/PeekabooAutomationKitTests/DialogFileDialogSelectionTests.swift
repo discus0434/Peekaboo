@@ -80,6 +80,72 @@ struct DialogFileDialogSelectionTests {
         #expect(pressed == (shouldPress ? [open] : []))
     }
 
+    @Test(arguments: ["stable", "replacement", "missing", "refreshFailure", "focusDenied"])
+    func `Split open revalidates the original button after input resumes`(change: String) async throws {
+        let open = Self.button()
+        let replacement = Self.button()
+        var row = Self.element(role: "AXRow", selected: true)
+        row.attributes?["AXURL"] = .string("file:///files/alpha.txt")
+        let panel = Self.panel(children: [open, row])
+        let fixture = try SelectionFixture(panel: panel)
+        let resumedChildren = change == "missing" ? [row] : [replacement, row]
+        var resumed = false
+        var focused = false
+        var pressed: [Element] = []
+        let split: FileDialogInput.Boundary = { phase in
+            guard phase == .input else { return }
+            resumed = true
+            if change == "replacement" || change == "missing" {
+                fixture.children[panel] = resumedChildren
+            }
+        }
+        let access = DialogService.ButtonAccess(
+            read: { _, name in
+                // 差し替え前後で表示名も識別子も同じ。元の要素も読み取り可能なままにする。
+                switch name {
+                case "AXTitle": ("Open" as CFString, .success)
+                case "AXIdentifier": ("OKButton" as CFString, .success)
+                default: (nil, .noValue)
+                }
+            },
+            refresh: { service, _ in
+                #expect(resumed)
+                if change == "refreshFailure" {
+                    throw service.targetUnavailable("Panel unavailable")
+                }
+            },
+            focus: { service, _ in
+                #expect(resumed)
+                focused = true
+                if change == "focusDenied" {
+                    throw service.targetUnavailable("Focus denied")
+                }
+            },
+            press: { _, button, _ in
+                #expect(focused)
+                pressed.append(button)
+                return .confirmedNoChange()
+            })
+        try await FileDialogInput.$boundary.withValue(split) {
+            do {
+                let result = try await fixture.service().clickButton(
+                    in: panel,
+                    buttonText: "default",
+                    allowFallbackToDefaultAction: true,
+                    allowGlobalFallback: true,
+                    execution: fixture.execution,
+                    selectedFile: "/files/alpha.txt",
+                    access: access)
+                #expect(change == "stable")
+                #expect(result.details["button"] == "Open")
+            } catch DialogError.buttonNotFound where change == "missing" {
+            } catch is DesktopActionFailure where ["replacement", "refreshFailure", "focusDenied"].contains(change) {}
+        }
+        #expect(resumed)
+        #expect(focused == (change == "stable" || change == "focusDenied"))
+        #expect(pressed == (change == "stable" ? [open] : []))
+    }
+
     @Test
     func `Path derivation follows file and directory intent`() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -580,6 +646,7 @@ final class SelectionFixture {
     }
 
     let execution: DialogService.FileExecution
+    var children: [Element: [Element]] = [:]
     var selectedItems: [Element: [Element]] = [:]
     var deadlines: [ContinuousClock.Instant] = []
     var folderURL: (@MainActor () -> URL?)?
@@ -628,7 +695,8 @@ final class SelectionFixture {
             #expect(owner == self.execution.target.identity.processIdentity)
             self.deadlines.append(budget.deadline)
             return DialogHierarchyNode(
-                evidence: DialogElementClassifier.evidence(for: element), children: element.children() ?? [])
+                evidence: DialogElementClassifier.evidence(for: element),
+                children: self.children[element] ?? element.children() ?? [])
         }
         readers.selectionURL = { element, _, _ in
             if let folderURL = self.folderURL {
@@ -660,7 +728,7 @@ final class SelectionFixture {
 }
 
 @MainActor
-private final class SelectionInputDriver: SyntheticInputDriving {
+final class SelectionInputDriver: SyntheticInputDriving {
     var typed: [String] = []
     var hotkeys: [[String]] = []
     var clicks = 0

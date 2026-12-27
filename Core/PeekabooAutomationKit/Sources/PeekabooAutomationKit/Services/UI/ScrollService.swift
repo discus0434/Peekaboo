@@ -528,6 +528,9 @@ public final class ScrollService {
     }
 
     private func resolveScrollPoint(_ request: ScrollRequest) async throws -> CGPoint {
+        if let point = MoltInputGuard.current?.scrollPoint {
+            return point
+        }
         guard let target = request.target else {
             let location = self.getCurrentMouseLocation()
             self.logger.debug(
@@ -588,6 +591,7 @@ public final class ScrollService {
     }
 
     private func postScrollTick(context: ScrollExecutionContext, tickSize: Int) throws {
+        try MoltInputGuard.current?.validate(at: context.startingPoint)
         try self.syntheticInputDriver.scroll(
             deltaX: Double(context.deltas.deltaX * tickSize),
             deltaY: Double(context.deltas.deltaY * tickSize),

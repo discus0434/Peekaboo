@@ -197,13 +197,15 @@ extension DialogService {
 
             do {
                 let resolution = if let request {
-                    try await self.resolveFileDialogElementResolution(target: request.target, revalidate: false)
+                    try await self.panelIO.resolve(self, request.target)
                 } else {
                     try await self.resolveFileDialogElementResolution(appName: appName)
                 }
                 let execution = try request.map { try FileExecution(request: $0, resolution: resolution) }
                 failureTarget = resolution.target
-                return try await self.withOpenPanelInput(execution: execution, requested: resolvedActionButton) {
+                return try await self.withOpenPanelInput(
+                    execution: execution, requested: resolvedActionButton, access: self.panelIO.buttons)
+                {
                     try await perform(resolution, execution: execution)
                 }
             } catch {

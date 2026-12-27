@@ -97,6 +97,7 @@ enum TypeServiceSpecialKeyMapping {
             throw PeekabooError.operationError(message: "Failed to create keyboard event")
         }
 
+        try MoltInputGuard.current?.validate()
         eventPoster(events.keyDown)
         interEventDelay()
         eventPoster(events.keyUp)

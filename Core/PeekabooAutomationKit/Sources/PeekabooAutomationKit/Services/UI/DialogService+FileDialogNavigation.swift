@@ -151,11 +151,19 @@ extension DialogService {
                 children: { self.sheetFirstTraversalChildren(for: $0) })
         }
 
-        guard let disclosure = findDisclosureCandidate(in: dialog) else { return nil }
-
-        // Only click if it appears to be collapsed, or if we can't infer state (we'll still try once).
-        let title = (disclosure.title() ?? "").lowercased()
-        let description = (disclosure.attribute(Attribute<String>("AXDescription")) ?? "").lowercased()
+        let candidate: Disclosure
+        if FileDialogInput.boundary != nil, let execution {
+            guard let current = execution.disclosure else { return nil }
+            candidate = current
+        } else {
+            guard let current = findDisclosureCandidate(in: dialog) else { return nil }
+            candidate = Disclosure(
+                element: current,
+                title: (current.title() ?? "").lowercased(),
+                detail: (current.attribute(Attribute<String>("AXDescription")) ?? "").lowercased())
+        }
+        let title = candidate.title
+        let description = candidate.detail
         let shouldClick = title.contains("show details") ||
             description.contains("show details") ||
             (title.isEmpty && description.isEmpty)
@@ -165,13 +173,10 @@ extension DialogService {
         do {
             try await FileDialogInput.request()
             try self.requireFileExecutionFocus(execution)
-            if FileDialogInput.boundary != nil {
-                guard let current = findDisclosureCandidate(in: dialog), Self.sameElement(current, disclosure),
-                      (current.title() ?? "").lowercased() == title,
-                      (current.attribute(Attribute<String>("AXDescription")) ?? "").lowercased() == description
-                else { throw self.targetUnavailable("File panel disclosure changed before dispatch.") }
+            if FileDialogInput.boundary != nil, execution?.disclosure?.matches(candidate) != true {
+                throw self.targetUnavailable("File panel disclosure changed before dispatch.")
             }
-            try sequence.record(.outcome(self.pressOrClick(disclosure, allowGlobalFallback: true)))
+            try sequence.record(.outcome(self.panelIO.buttons.press(self, candidate.element, true)))
             try await FileDialogInput.release()
             try await Task.sleep(for: .milliseconds(250))
             return sequence.successResolution().outcome
@@ -372,6 +377,7 @@ extension DialogService {
             self.logger.debug("Navigating via Go to Folder (Cmd+Shift+G): \(path)")
 
             var navigationSheet: FileNavigationSheet?
+            defer { execution?.navigationSheet = nil }
             let keyboardOutcome = try await self.performGoToFolderKeyboardNavigation(
                 path: path,
                 beforeOpen: { try self.requireFileExecutionFocus(execution) },
@@ -389,7 +395,7 @@ extension DialogService {
                         throw self.targetUnavailable("Go to Folder has no retained path field.")
                     }
                     return GoToFolderField(write: { value in
-                        guard let outcome = try self.setFileDialogValue(value, field: field) else {
+                        guard let outcome = try self.panelIO.write(self, value, field) else {
                             throw self.targetUnavailable("Go to Folder cannot accept an exact path assignment.")
                         }
                         return outcome
@@ -400,6 +406,7 @@ extension DialogService {
                 reassertFocus: {
                     if let execution {
                         navigationSheet = try await self.resolveFileNavigationSheet(execution)
+                        execution.navigationSheet = navigationSheet
                         return nil
                     }
                     return try await self.ensureDialogFocus(dialog: dialog, appName: appName)
@@ -427,7 +434,14 @@ extension DialogService {
         // macOS also detaches the Go to Folder sheet asynchronously after committing the path.
         while true {
             try Task.checkCancellation()
-            if presence(sheet.dialog, execution.resolution.element) == .absent {
+            if FileDialogInput.boundary != nil {
+                let budget = try DialogOperationDeadline.resolve(operationName: "Go to Folder dismissal")
+                let scan = try await self.scanPanel(execution, access: self.panelIO.buttons, budget: budget)
+                if scan.sheet == nil {
+                    return
+                }
+                guard scan.sheet == sheet.dialog else { throw self.targetUnavailable("Go to Folder was replaced.") }
+            } else if presence(sheet.dialog, execution.resolution.element) == .absent {
                 return
             }
             let now = ContinuousClock.now

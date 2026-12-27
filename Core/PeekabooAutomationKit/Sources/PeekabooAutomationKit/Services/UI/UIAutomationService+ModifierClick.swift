@@ -401,6 +401,7 @@ extension UIAutomationService {
                 eventType: .flagsChanged))
         return {
             try withExtendedLifetime(source) {
+                try MoltInputGuard.current?.validate(at: point)
                 events.forEach { $0.post(tap: .cghidEventTap) }
                 try ModifierClickDispatchBarrier.waitForCompletion(
                     baseline: baseline,

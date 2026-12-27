@@ -14,10 +14,12 @@ struct DialogSplitOpenPanelTests {
     @Test(arguments: [
         "save", "name", "label", "identifier", "subrole", "title", "unknown", "duplicate", "unreadable",
         "open", "explicit", "resume", "mismatch", "legacy", "missing", "saveOnly", "pair", "browser",
+        "richOpen", "richSave", "richName", "richDuplicate", "richID", "number", "valueFailure",
     ])
     func `Panel validation precedes input and dispatch`(scenario: String) async throws {
         let title = switch scenario {
         case "explicit": "選択"
+        case "richOpen": ""
         case "missing": "Continue"
         case "saveOnly", "legacy": "Save"
         default: "Open"
@@ -30,7 +32,12 @@ struct DialogSplitOpenPanelTests {
         }
         var row = Fixture.element(role: "AXRow", selected: true)
         row.attributes?["AXURL"] = .string("file:///files/alpha.txt")
-        let panel = Self.panel(scenario, children: [open, cancel, row])
+        let extra = Fixture.element(role: scenario == "richName" ? "AXStaticText" : "AXButton")
+        var controls = [open, cancel, row]
+        if ["richSave", "richName", "richDuplicate", "number", "valueFailure"].contains(scenario) {
+            controls.append(extra)
+        }
+        let panel = Self.panel(scenario, children: controls)
         let fixture = try SelectionFixture(panel: panel)
         let service = fixture.service()
         var requests = 0
@@ -42,6 +49,14 @@ struct DialogSplitOpenPanelTests {
         }
         let access = DialogService.ButtonAccess(
             read: { element, name in
+                if element == extra {
+                    return Self.extraAttribute(scenario, name: name)
+                }
+                if element == open, (scenario == "richOpen" && name == "AXTitle") ||
+                    (scenario == "richID" && name == "AXIdentifier")
+                {
+                    return (NSAttributedString(string: name == "AXTitle" ? "Open" : "OKButton"), .success)
+                }
                 if scenario == "unreadable", element == open, name == "AXTitle" {
                     return (nil, .cannotComplete)
                 }
@@ -57,7 +72,7 @@ struct DialogSplitOpenPanelTests {
                 pressed.append(button)
                 return .confirmedNoChange()
             })
-        let accepted = ["open", "explicit", "legacy", "pair", "browser"].contains(scenario)
+        let accepted = ["open", "explicit", "legacy", "pair", "browser", "richOpen", "number"].contains(scenario)
         let requested = ["explicit", "mismatch"].contains(scenario) ? "選択" : "default"
         let button = scenario == "legacy" ? "Save" : requested
         do {
@@ -81,16 +96,27 @@ struct DialogSplitOpenPanelTests {
             }
             #expect(accepted)
         } catch is DialogError where scenario == "missing" {
-        } catch is PeekabooError where scenario == "unreadable" {
+        } catch is PeekabooError where ["unreadable", "richID", "valueFailure"].contains(scenario) {
         } catch is DesktopActionFailure where !accepted {}
         let expectedRequests = switch scenario {
-        case "open", "explicit", "pair", "browser": 2
+        case "open", "explicit", "pair", "browser", "richOpen", "number": 2
         case "resume": 1
         default: 0
         }
         #expect(requests == expectedRequests)
         #expect(fixture.keyTaps == (accepted ? 1 : 0))
         #expect(pressed == (accepted ? [open] : []))
+    }
+
+    private static func extraAttribute(_ scenario: String, name: String) -> DialogHierarchyReader.AttributeRead {
+        switch (scenario, name) {
+        case ("richSave", "AXLabel"): (NSAttributedString(string: "保存"), .success)
+        case ("richName", "AXValue"): (NSAttributedString(string: "名前："), .success)
+        case ("richDuplicate", "AXTitle"): (NSAttributedString(string: "Choose"), .success)
+        case ("number", "AXValue"): (NSNumber(value: 1), .success)
+        case ("valueFailure", "AXValue"): (nil, .cannotComplete)
+        default: (nil, .attributeUnsupported)
+        }
     }
 
     private static func panel(_ scenario: String, children: [Element]) -> Element {
@@ -124,5 +150,242 @@ struct DialogSplitOpenPanelTests {
             panel.attributes?["AXTitle"] = .string("Save As Report")
         }
         return panel
+    }
+}
+
+extension DialogSplitOpenPanelTests {
+    @Test(arguments: [
+        "before",
+        "expand",
+        "afterExpansion",
+        "saveSheet",
+        "saveField",
+        "unknownSheet",
+        "replaceSheet",
+        "replaceField",
+        "beforeReturn",
+        "lateSaveField",
+    ])
+    func `Handle file dialog refuses a foreign sheet before the next mutation`(scenario: String) async throws {
+        let disclosure = Fixture.element(role: "AXDisclosureTriangle", name: "Show Details")
+        let controls = [
+            disclosure,
+            Fixture.element(role: "AXButton", name: "Choose"),
+            Fixture.element(role: "AXButton", name: "Cancel"),
+        ]
+        let panel = Self.panel("open", children: controls)
+        let fixture = try SelectionFixture(panel: panel)
+        let driver = SelectionInputDriver()
+        var field = Fixture.element(role: "AXTextField")
+        field.attributes?["AXIdentifier"] = .string("PathTextField")
+        var replacement = Fixture.element(role: "AXTextField")
+        replacement.attributes?["AXIdentifier"] = .string("PathTextField")
+        var saveField = Fixture.element(role: "AXTextField")
+        saveField.attributes?["AXIdentifier"] = .string("saveAsNameTextField")
+        var save = Fixture.element(role: "AXSheet", children: [field])
+        save.attributes?["AXSubrole"] = .string("AXSaveDialog")
+        save.attributes?["AXIdentifier"] = .string("GoToWindow")
+        var go = Fixture.element(role: "AXSheet", children: [field])
+        go.attributes?["AXIdentifier"] = .string("GoToWindow")
+        var other = Fixture.element(role: "AXSheet", children: [field])
+        other.attributes?["AXIdentifier"] = .string("GoToWindow")
+        let unknown = Fixture.element(role: "AXSheet", children: [field])
+        var inputs = 0
+        var pressed: [Element] = []
+        var writes: [Element] = []
+        var readers = DialogDiscoveryReaders()
+        readers.hierarchyNode = { element, _, _ in
+            var children = element.children() ?? []
+            if element == panel {
+                switch scenario {
+                case "before": children.append(save)
+                case "expand" where inputs >= 1: children.append(save)
+                case "afterExpansion" where inputs >= 2: children.append(save)
+                case "saveSheet" where !driver.hotkeys.isEmpty: children.append(save)
+                case "unknownSheet" where !driver.hotkeys.isEmpty: children.append(unknown)
+                case "replaceSheet" where inputs >= 3: children.append(other)
+                case "beforeReturn" where inputs >= 4: children.append(save)
+                default:
+                    if !driver.hotkeys.isEmpty {
+                        children.append(go)
+                    }
+                }
+            } else if element == go {
+                if scenario == "replaceField", inputs >= 3 {
+                    children = [replacement]
+                }
+                if scenario == "saveField" {
+                    children = [saveField]
+                }
+            }
+            return DialogHierarchyNode(evidence: DialogElementClassifier.evidence(for: element), children: children)
+        }
+        var io = DialogService.PanelIO()
+        io.resolve = { _, _ in fixture.execution.resolution }
+        io.buttons.read = { element, name in
+            if scenario == "lateSaveField", inputs >= 4, element == field, name == "AXIdentifier" {
+                return ("saveAsNameTextField" as CFString, .success)
+            }
+            return Self.readAttribute(element, name)
+        }
+        io.buttons.press = { _, button, _ in
+            pressed.append(button)
+            return .confirmedNoChange()
+        }
+        io.write = { _, _, target in
+            writes.append(target)
+            return .confirmedNoChange()
+        }
+        let service = DialogService(
+            syntheticInputDriver: driver,
+            discoveryReaders: readers,
+            panelIO: io,
+            focusService: DialogDiscoveryFocusRecorder())
+        let request = try DialogFileExecutionRequest(
+            target: fixture.execution.request.target,
+            path: "/files",
+            ensureExpanded: true)
+        let boundary: FileDialogInput.Boundary = {
+            if $0 == .input {
+                inputs += 1
+            }
+        }
+        do {
+            _ = try await FileDialogInput.$boundary.withValue(boundary) { try await service.handleFileDialog(request) }
+            Issue.record("Unexpected file dialog dispatch")
+        } catch let failure as DesktopActionFailure {
+            #expect(!failure.message.contains("retain the requested path"))
+        }
+        let expectedInputs = Self.expectedInputs(scenario)
+        #expect(inputs == expectedInputs)
+        #expect(pressed == (expectedInputs >= 2 ? [disclosure] : []))
+        #expect(driver.hotkeys == (expectedInputs >= 2 && scenario != "afterExpansion" ? [["cmd", "shift", "g"]] : []))
+        #expect(writes == (expectedInputs == 4 ? [field] : []))
+        #expect(driver.keyTaps == 0)
+        #expect(driver.typed.isEmpty)
+        #expect(driver.clicks == 0)
+    }
+
+    private static func expectedInputs(_ scenario: String) -> Int {
+        switch scenario {
+        case "before": 0
+        case "expand": 1
+        case "afterExpansion", "unknownSheet", "saveSheet", "saveField": 2
+        case "replaceSheet", "replaceField": 3
+        case "beforeReturn", "lateSaveField": 4
+        default: -1
+        }
+    }
+
+    private static func readAttribute(_ element: Element, _ name: String) -> DialogHierarchyReader.AttributeRead {
+        if name == "AXEnabled" {
+            return (kCFBooleanTrue, .success)
+        }
+        guard let text = element.attribute(Attribute<String>(name)) else { return (nil, .noValue) }
+        return (text as CFString, .success)
+    }
+
+    @Test(arguments: ["Export Destination", "保存先を選択"])
+    func `Open validation ignores search text and does not enumerate file rows`(title: String) async throws {
+        var search = Fixture.element(role: "AXTextField")
+        search.attributes?["AXSubrole"] = .string("AXSearchField")
+        search.attributes?["AXValue"] = .string("Name:")
+        let row = Fixture.element(role: "AXRow")
+        let table = Fixture.element(role: "AXTable", children: Array(repeating: row, count: 10000))
+        let list = Fixture.element(role: "AXList")
+        let column = Fixture.element(role: "AXScrollArea", children: [list])
+        let browser = Fixture.element(role: "AXBrowser", children: [column])
+        var panel = Self.panel(
+            "open",
+            children: [
+                search,
+                table,
+                browser,
+                Fixture.element(role: "AXButton", name: "Choose"),
+                Fixture.element(role: "AXButton", name: "Cancel"),
+            ])
+        panel.attributes?["AXTitle"] = .string(title)
+        let fixture = try SelectionFixture(panel: panel)
+        var readers = DialogDiscoveryReaders()
+        var columnReads = 0
+        var rowReads = 0
+        readers.hierarchyNode = { element, _, _ in
+            if element == row || element == list {
+                rowReads += 1
+            }
+            return DialogHierarchyNode(
+                evidence: DialogElementClassifier.evidence(for: element),
+                children: element.children() ?? [])
+        }
+        readers.panelIdentifier = { _, _, _ in "ColumnView" }
+        readers.panelElements = { _, name, _, _ in name == "AXColumns" ? [column] : [list] }
+        readers.columnNode = { element, _, _ in
+            columnReads += 1
+            return DialogHierarchyNode(evidence: DialogElementClassifier.evidence(for: element), children: [])
+        }
+        let driver = SelectionInputDriver()
+        let service = DialogService(syntheticInputDriver: driver, discoveryReaders: readers)
+        let access = DialogService.ButtonAccess(read: { Self.readAttribute($0, $1) })
+        let boundary: FileDialogInput.Boundary = { _ in }
+        _ = try await FileDialogInput.$boundary.withValue(boundary) {
+            try await service.withOpenPanelInput(execution: fixture.execution, requested: "Choose", access: access) {
+                try await FileDialogInput.request()
+                return DialogActionResult(
+                    success: true,
+                    action: .handleFileDialog,
+                    details: [:],
+                    outcome: .confirmedNoChange())
+            }
+        }
+        #expect(columnReads == 2)
+        #expect(rowReads == 0)
+    }
+}
+
+extension DialogSplitOpenPanelTests {
+    @Test
+    func `A stalled native attribute on resume frees MainActor and expires without input`() async throws {
+        let open = Fixture.element(role: "AXButton")
+        let cancel = Fixture.element(role: "AXButton")
+        let panel = Self.panel("open", children: [open, cancel])
+        let fixture = try SelectionFixture(panel: panel)
+        let identity = DialogAXReadIdentity(element: open.underlyingElement)
+        let resumed = DispatchSemaphore(value: 0)
+        @MainActor final class Heartbeat { var observed = false }
+        let heartbeat = Heartbeat()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let access = DialogService.ButtonAccess(copy: { element, name in
+            if resumed.wait(timeout: .now()) == .success {
+                Task { @MainActor in heartbeat.observed = true }
+                _ = release.wait(timeout: .now() + 3)
+            }
+            if name == "AXTitle" {
+                return ((element == identity ? "Open" : "Cancel") as CFString, .success)
+            }
+            return (nil, .noValue)
+        })
+        let service = fixture.service()
+        let boundary: FileDialogInput.Boundary = { phase in
+            if phase == .input {
+                resumed.signal()
+            }
+        }
+        let start = ContinuousClock.now
+        do {
+            _ = try await FileDialogInput.$boundary.withValue(boundary) {
+                try await service.withOpenPanelInput(execution: fixture.execution, requested: "Open", access: access) {
+                    let budget = try DialogOperationDeadline.bounded(timeoutSeconds: 0.5, operationName: "resume")
+                    return try await DialogOperationDeadline.$current.withValue(budget) {
+                        _ = try await service.commitPathTextField(path: "/files", requireFocus: {}, read: { "/files" })
+                        return DialogActionResult(success: true, action: .handleFileDialog)
+                    }
+                }
+            }
+            Issue.record("Stalled read accepted")
+        } catch PeekabooError.timeout {}
+        #expect(start.duration(to: .now) < .seconds(2))
+        #expect(heartbeat.observed)
+        #expect(fixture.keyTaps == 0)
     }
 }

@@ -201,7 +201,53 @@ public actor PeekabooMCPServer {
         if request.name == "molt_dialog_file_v1" {
             return try await self.fileStep(request.arguments)
         }
+        if request.name == "molt_guarded_input_v1" {
+            return try await self.guardedInput(request.arguments)
+        }
         return try await self.executeRegisteredTool(request)
+    }
+
+    private static let inputNotStarted = CallTool.Result(
+        content: [.text(text: "MOLT_GUARD_NOT_STARTED", annotations: nil, _meta: nil)], isError: true)
+
+    private func guardedInput(_ fields: [String: Value]) async throws -> CallTool.Result {
+        // リモート実行では最終送出点に TaskLocal が届かない。
+        guard let input = MoltGuardedInput(fields), self.toolContext.executionPolicy != .backgroundOnly,
+              self.toolContext.windows is PeekabooAutomationKit.WindowManagementService,
+              self.toolContext.automation is PeekabooAutomationKit.UIAutomationService
+        else { return Self.inputNotStarted }
+        let request = try ToolCallRequest(params: .object([
+            "name": .string(input.operation.rawValue), "arguments": .object(input.args),
+        ]))
+        let session = await MoltInputGuard.Session(
+            front: input.front, target: input.target, scrollPoint: input.scrollPoint)
+        return try await Self.runGuardedInput(session: session) {
+            try await self.executeRegisteredTool(request)
+        }
+    }
+
+    static func runGuardedInput(
+        session: MoltInputGuard.Session,
+        execute: @Sendable () async throws -> CallTool.Result) async throws -> CallTool.Result
+    {
+        do {
+            try await session.validate()
+        } catch is MoltInputGuard.Rejected {
+            return self.inputNotStarted
+        }
+
+        // 登録ツールに渡した後は、途中まで入力済みの可能性がある。
+        let refusal = CallTool.Result(
+            content: [.text(text: "MOLT_GUARD_REJECTED", annotations: nil, _meta: nil)], isError: true)
+        do {
+            let result = try await MoltInputGuard.$current.withValue(session) { try await execute() }
+            return await session.rejected ? refusal : result
+        } catch {
+            if await session.rejected {
+                return refusal
+            }
+            throw error
+        }
     }
 
     private func fileStep(_ fields: [String: Value]) async throws -> CallTool.Result {

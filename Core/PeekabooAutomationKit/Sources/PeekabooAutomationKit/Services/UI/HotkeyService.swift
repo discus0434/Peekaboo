@@ -422,6 +422,7 @@ public final class HotkeyService {
         }
 
         try Task.checkCancellation()
+        try MoltInputGuard.current?.validate()
         self.foregroundEventPoster(events.keyDown)
         var emittedUnitCount = 1
         var keyUpPosted = false

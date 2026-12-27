@@ -1036,6 +1036,7 @@ public final class FocusManagementService {
                     expectedIdentity,
                     windowID: windowID,
                     element: initialHandle.element)
+                try MoltInputGuard.current?.validate(focusing: windowID)
             })
 
         guard let refreshedHandle = self.windowIdentityService.findWindow(byID: windowID, in: runningApp) ??
@@ -1082,6 +1083,7 @@ public final class FocusManagementService {
         dispatchGuard: FocusDispatchGuard?,
         onDispatch: ((FocusDispatchRecord) -> Void)?) async throws
     {
+        try MoltInputGuard.current?.validate(focusing: windowID)
         switch FocusSpaceActionPlan.make(
             bringToCurrentSpace: bringToCurrentSpace,
             expectedIdentity: expectedIdentity)
@@ -1180,6 +1182,7 @@ public final class FocusManagementService {
                             context.expectedIdentity,
                             windowID: windowID,
                             element: windowElement)
+                        try MoltInputGuard.current?.validate(focusing: windowID)
                         try context.dispatchGuard?.validate(.setMainWindow)
                         let madeMain = try FocusDispatchAccounting.acceptingBool(
                             delivery: .init(mechanism: .accessibilityValue, mode: .foreground),
@@ -1198,6 +1201,7 @@ public final class FocusManagementService {
                             context.expectedIdentity,
                             windowID: windowID,
                             element: windowElement)
+                        try MoltInputGuard.current?.validate(focusing: windowID)
                         try context.dispatchGuard?.validate(.raiseWindow)
                         try FocusDispatchAccounting.submittingRaise(
                             onDispatch: context.onDispatch,

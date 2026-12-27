@@ -524,6 +524,7 @@ struct ActionInputDriver: ActionInputDriving {
         guard element.supportsAction(actionName) else {
             throw ActionInputError.unsupported(.actionUnsupported)
         }
+        try MoltInputGuard.current?.validate()
         try beforeMutation()
         if actionName == AXActionNames.kAXPressAction {
             try Task.checkCancellation()
@@ -759,6 +760,7 @@ struct ActionInputDriver: ActionInputDriving {
     }
 
     private static func validateBeforeMutation(_ beforeMutation: @MainActor () throws -> Void) throws {
+        try MoltInputGuard.current?.validate()
         try beforeMutation()
         try Task.checkCancellation()
     }
