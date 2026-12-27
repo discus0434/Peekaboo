@@ -11,6 +11,23 @@ import Testing
 @MainActor
 @Suite("File dialog file selection")
 struct DialogFileDialogSelectionTests {
+    @Test(arguments: ["AXTitle", "AXLabel", "AXValue"])
+    func `Split open checks displayed action and identifier after selection lookup`(source: String) throws {
+        var button = Self.element(role: "AXButton")
+        button.attributes?[source] = .string("Open  ")
+        button.attributes?["AXIdentifier"] = .string("OKButton")
+        let pinned = try #require(DialogService.OpenButton(button))
+        #expect(pinned.title == "Open")
+        #expect(DialogService.OpenButton(button) == pinned)
+        button.attributes?["AXIdentifier"] = .string("CancelButton")
+        #expect(DialogService.OpenButton(button) != pinned)
+        button.attributes?["AXIdentifier"] = .string("OKButton")
+        button.attributes?[source] = .string("Choose")
+        #expect(DialogService.OpenButton(button) != pinned)
+        button.attributes?["AXTitle"] = .string("Save")
+        #expect(DialogService.OpenButton(button) == nil)
+    }
+
     @Test
     func `Path derivation follows file and directory intent`() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -169,6 +186,55 @@ struct DialogFileDialogSelectionTests {
             let matches = try await fixture.service().fileDialogHasSelectedFile(
                 folder ? "/files" : "/files/alpha.txt", in: panel, execution: fixture.execution, budget: Self.budget())
             #expect(matches == (change == "unchanged"))
+        }
+    }
+
+    @Test(arguments: ["AXSelectedRows", "AXSelectedChildren", "AXSelected"], [1, 2, 3])
+    func `Split open never infers an empty folder selection from failed reads`(
+        attribute: String, failures: Int) async throws
+    {
+        var panel = Self.panel(children: [])
+        panel.attributes?["AXURL"] = .string("file:///files/")
+        let fixture = try SelectionFixture(panel: panel)
+        fixture.selectionRead = { _, pass, name in
+            if name == attribute, (failures & pass) != 0 {
+                return (nil, .cannotComplete)
+            }
+            return (nil, .attributeUnsupported)
+        }
+        let split: FileDialogInput.Boundary = { _ in }
+        await FileDialogInput.$boundary.withValue(split) {
+            await #expect(throws: PeekabooError.self) {
+                _ = try await fixture.service().fileDialogHasSelectedFile(
+                    "/files", in: panel, execution: fixture.execution, budget: Self.budget())
+            }
+        }
+    }
+
+    @Test
+    func `Split open refuses a hidden additional selection when both scans are incomplete`() async throws {
+        var row = Self.element(role: "AXRow", selected: true)
+        row.attributes?["AXURL"] = .string("file:///files/alpha.txt")
+        let extra = Self.element(role: "AXRow", selected: true)
+        let panel = Self.panel(children: [row, extra])
+        let fixture = try SelectionFixture(panel: panel)
+        let target = row
+        fixture.selectionRead = { element, _, name in
+            guard name == "AXSelected" else { return (nil, .attributeUnsupported) }
+            if element == target {
+                return (kCFBooleanTrue, .success)
+            }
+            if element == extra {
+                return (nil, .cannotComplete)
+            }
+            return (nil, .attributeUnsupported)
+        }
+        let split: FileDialogInput.Boundary = { _ in }
+        await FileDialogInput.$boundary.withValue(split) {
+            await #expect(throws: PeekabooError.self) {
+                _ = try await fixture.service().fileDialogHasSelectedFile(
+                    "/files/alpha.txt", in: panel, execution: fixture.execution, budget: Self.budget())
+            }
         }
     }
 
@@ -443,6 +509,7 @@ private final class SelectionFixture {
     var selectedItems: [Element: [Element]] = [:]
     var deadlines: [ContinuousClock.Instant] = []
     var onURLRead: (@MainActor () -> Void)?
+    var selectionRead: ((Element, Int, String) -> DialogHierarchyReader.AttributeRead)?
     var selectAfterReads = 0
     var reads = 0
 
@@ -497,6 +564,13 @@ private final class SelectionFixture {
             #expect(owner == self.execution.target.identity.processIdentity)
             self.deadlines.append(budget.deadline)
             self.reads += 1
+            if let read = self.selectionRead {
+                let raw = try DialogFileSelectionReader.readAttributes(budget: budget) { read(element, self.reads, $0) }
+                return DialogFileSelectionMetadata(
+                    isSelected: raw.isSelected,
+                    names: raw.names,
+                    selectedItems: raw.selectedItems.map { Element($0.element) })
+            }
             let metadata = DialogFileSelectionMetadata.readDirect(element)
             return DialogFileSelectionMetadata(
                 isSelected: metadata.isSelected,

@@ -18,6 +18,23 @@ extension DialogService {
             .lowercased()
     }
 
+    /// Molt の openPanel と同じ優先順で、要求文字列ではなく実際の表示を照合する。
+    struct OpenButton: Equatable {
+        let title: String
+        let identifier: String?
+
+        @MainActor
+        init?(_ button: Element) {
+            let raw = button.title().flatMap { $0.isEmpty ? nil : $0 }
+                ?? button.label().flatMap { $0.isEmpty ? nil : $0 }
+                ?? button.stringValue()
+            guard let title = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  ["開く", "Open", "選択", "Choose"].contains(title) else { return nil }
+            self.title = title
+            self.identifier = button.attribute(Attribute<String>("AXIdentifier"))
+        }
+    }
+
     func clickButton(
         in dialog: Element,
         buttonText: String,
@@ -38,13 +55,17 @@ extension DialogService {
         }
 
         let identifierAttribute = Attribute<String>("AXIdentifier")
-        let resolvedButtonTitle = targetButton.title() ?? buttonText
-        let resolvedButtonIdentifier = targetButton.attribute(identifierAttribute)
+        let resolvedButtonTitle: String
+        let resolvedButtonIdentifier: String?
+        let expected: OpenButton?
 
         if FileDialogInput.boundary != nil {
-            guard let execution, let selectedFile else {
+            guard let execution, let selectedFile, let initial = OpenButton(targetButton) else {
                 throw self.targetUnavailable("Open panel selection is missing.")
             }
+            expected = initial
+            resolvedButtonTitle = initial.title
+            resolvedButtonIdentifier = initial.identifier
             // 探索や選択反映の待機は済んでいる。表示確認の間に選択やボタンが変われば押さない。
             try await FileDialogInput.request()
             _ = try await self.refreshFileExecution(execution)
@@ -52,20 +73,26 @@ extension DialogService {
             guard let button = self.resolveButton(
                 in: current, requestedTitle: buttonText, allowFallbackToDefaultAction: allowFallbackToDefaultAction),
                 Self.sameElement(button, targetButton),
-                (button.title() ?? buttonText) == resolvedButtonTitle,
-                button.attribute(identifierAttribute) == resolvedButtonIdentifier,
-                ["開く", "Open", "選択", "Choose"].contains(resolvedButtonTitle)
+                OpenButton(button) == initial
             else { throw self.targetUnavailable("Open panel button changed before dispatch.") }
             let budget = try DialogOperationDeadline.resolve(operationName: "file selection recheck")
             guard try await self.fileDialogHasSelectedFile(
                 selectedFile, in: dialog, execution: execution, budget: budget)
             else { throw DialogError.fileSelectionNotVerified(path: selectedFile) }
+        } else {
+            expected = nil
+            resolvedButtonTitle = targetButton.title() ?? buttonText
+            resolvedButtonIdentifier = targetButton.attribute(identifierAttribute)
         }
 
         self.logger.debug("Clicking button: \(resolvedButtonTitle)")
         try self.requireFileExecutionFocus(execution)
         if execution != nil, targetButton.isEnabled() != true {
             throw self.targetUnavailable("The selected file-dialog button is no longer enabled.")
+        }
+        // 選択の再走査中にも同じ AX 要素の役割が変わり得る。ここから押下まで await しない。
+        if let expected, OpenButton(targetButton) != expected {
+            throw self.targetUnavailable("Open panel button changed during selection verification.")
         }
         let outcome = try self.pressOrClick(targetButton, allowGlobalFallback: allowGlobalFallback)
 
@@ -95,6 +122,9 @@ extension DialogService {
         let identifierAttribute = Attribute<String>("AXIdentifier")
         let normalizedRequested = self.normalizedDialogButtonTitle(requestedTitle)
 
+        if FileDialogInput.boundary != nil, normalizedRequested != "default" {
+            return buttons.first { OpenButton($0)?.title == requestedTitle }
+        }
         if normalizedRequested != "default",
            let match = buttons.first(where: { btn in
                guard let title = btn.title() else { return false }

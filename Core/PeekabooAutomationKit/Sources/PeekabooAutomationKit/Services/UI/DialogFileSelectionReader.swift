@@ -66,33 +66,29 @@ enum DialogFileSelectionReader {
         budget: DialogOperationDeadline,
         copyAttribute: (String) -> DialogHierarchyReader.AttributeRead) throws -> RawMetadata
     {
-        func value(_ name: String) throws -> CFTypeRef? {
+        func read(_ name: String) throws -> DialogHierarchyReader.AttributeRead {
             try budget.check()
             let result = copyAttribute(name)
             try budget.check()
-            return result.error == .success ? result.value : nil
+            return result
         }
         var names: [String] = []
         for name in ["AXValue", "AXTitle", "AXDescription"] {
-            if let raw = try value(name), CFGetTypeID(raw) == CFStringGetTypeID(), let text = raw as? String {
+            let result = try read(name)
+            if result.error == .success, let text = result.value as? String {
                 names.append(text)
             }
         }
+        // 読めなかった行を未選択とみなすと、現在のフォルダや複数選択を誤って確定する。
         var selectedItems: [DialogAXReadIdentity] = []
         for name in ["AXSelectedChildren", "AXSelectedRows"] {
-            if let raw = try value(name), CFGetTypeID(raw) == CFArrayGetTypeID(),
-               let items = raw as? [AnyObject], items.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() })
-            {
-                selectedItems += items.map {
-                    DialogAXReadIdentity(element: unsafeDowncast($0, to: AXUIElement.self))
-                }
-            }
+            let result = try read(name)
+            let items: [AXUIElement]? = try DialogHierarchyReader.attributeValue(result.value, error: result.error)
+            selectedItems += (items ?? []).map { DialogAXReadIdentity(element: $0) }
         }
-        let selected = try value("AXSelected")
-        return RawMetadata(
-            isSelected: selected.map { CFGetTypeID($0) == CFBooleanGetTypeID() && ($0 as? Bool) == true } ?? false,
-            names: names,
-            selectedItems: selectedItems)
+        let result = try read("AXSelected")
+        let selected: Bool? = try DialogHierarchyReader.attributeValue(result.value, error: result.error)
+        return RawMetadata(isSelected: selected == true, names: names, selectedItems: selectedItems)
     }
 
     struct RawMetadata: Sendable {
