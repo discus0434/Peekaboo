@@ -307,10 +307,8 @@ extension DialogService {
             }
             let commit = try await self.commitPathTextField(
                 path: requestedDirectory,
-                requireFocus: {
-                    try await requirePathField()
-                    try self.requireFileExecutionFocus(execution, field: pathField)
-                },
+                requireField: { try await requirePathField() },
+                requireFocus: { try self.requireFileExecutionFocus(execution, field: pathField) },
                 read: { try self.panelPathValue(pathField) })
             sequence.record(.outcome(commit))
             try await FileDialogInput.release()
@@ -367,20 +365,29 @@ extension DialogService {
     private func panelPathValue(_ field: Element) throws -> String? {
         let budget = try DialogOperationDeadline.resolve(operationName: "panel path value")
         let (value, error) = try self.panelIO.buttons.dispatchAttribute(field, "AXValue", budget: budget)
-        return error == .success ? value as? String : nil
+        // 同期 AX 通信中に期限を過ぎた場合、値が一致しても Return を送らない。
+        try budget.check()
+        return try DialogHierarchyReader.attributeValue(value, error: error)
     }
 
     func commitPathTextField(
         path: String,
-        requireFocus: @MainActor () async throws -> Void,
+        requireField: @MainActor () async throws -> Void = {},
+        requireFocus: @MainActor () throws -> Void,
         read: () throws -> String?) async throws -> DesktopActionOutcome
     {
         try await FileDialogInput.release()
         try await FileDialogInput.request()
-        try await requireFocus()
+        try await requireField()
+        try requireFocus()
         // 解放中は同じ欄のまま編集できる。非分割では Return 後にしか値を公開しないパネルも許容する。
-        if FileDialogInput.boundary != nil, try read() != path {
-            throw self.targetUnavailable("PathTextField did not retain the requested path.")
+        if FileDialogInput.boundary != nil {
+            guard try read() == path else {
+                throw self.targetUnavailable("PathTextField did not retain the requested path.")
+            }
+            // AXValue の応答待ちに入力先が変わり得る。再走査を挟まず窓・パネル・欄を再照合する。
+            try requireFocus()
+            try DialogOperationDeadline.current?.check()
         }
         return try self.fileDialogGlobalInput(operation: "commit the path field") {
             try self.syntheticInputDriver.tapKey(.return, modifiers: [])
@@ -439,7 +446,7 @@ extension DialogService {
                         }
                         return outcome
                     }, read: {
-                        field.rawAttributeValue(named: AXAttributeNames.kAXValueAttribute) as? String
+                        try self.panelPathValue(field)
                     })
                 },
                 reassertFocus: {
@@ -493,7 +500,7 @@ extension DialogService {
 
     struct GoToFolderField {
         let write: @MainActor (String) throws -> DesktopActionOutcome
-        let read: @MainActor () -> String?
+        let read: @MainActor () throws -> String?
     }
 
     func performGoToFolderKeyboardNavigation(
@@ -537,8 +544,13 @@ extension DialogService {
             try await FileDialogInput.request()
             try beforeInput()
             // 解放中に利用者が編集できる。再開後に実際の値を読み直してから確定する。
-            if let field, field.read() != path {
-                throw self.targetUnavailable("Go to Folder did not retain the requested path.")
+            if let field {
+                guard try field.read() == path else {
+                    throw self.targetUnavailable("Go to Folder did not retain the requested path.")
+                }
+                // 値が一致しても読取中にシートが失焦していれば Return は別の相手に届く。
+                try beforeInput()
+                try DialogOperationDeadline.current?.check()
             }
             try sequence.record(.outcome(self.fileDialogGlobalInput(operation: "commit Go to Folder") {
                 try self.syntheticInputDriver.tapKey(.return, modifiers: [])

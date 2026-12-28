@@ -301,8 +301,8 @@ struct DialogFileDialogSelectionTests {
         }
     }
 
-    @Test(arguments: ["unchanged", "replace", "add", "clear", "selectInFolder"])
-    func `Split open rejects selection changes during URL lookup`(change: String) async throws {
+    @Test(arguments: ["unchanged", "replace", "add", "clear", "selectInFolder"], [1, 2])
+    func `Split open rejects selection changes during URL lookup`(change: String, changeAt: Int) async throws {
         let container = Self.element(role: "AXOutline")
         var panel = Self.panel(children: [container])
         panel.attributes?["AXURL"] = .string("file:///files/")
@@ -313,7 +313,10 @@ struct DialogFileDialogSelectionTests {
         let other = Self.element(role: "AXRow", name: "other.txt")
         let folder = change == "selectInFolder"
         fixture.selectedItems[container] = folder ? [] : original
+        var urlReads = 0
         fixture.onURLRead = {
+            urlReads += 1
+            guard urlReads == changeAt else { return }
             switch change {
             case "replace", "selectInFolder": fixture.selectedItems[container] = [other]
             case "add": fixture.selectedItems[container] = original + [other]
@@ -326,6 +329,7 @@ struct DialogFileDialogSelectionTests {
         try await FileDialogInput.$boundary.withValue(split) {
             let matches = try await fixture.service().fileDialogHasSelectedFile(
                 folder ? "/files" : "/files/alpha.txt", in: panel, execution: fixture.execution, budget: Self.budget())
+            #expect(urlReads >= changeAt)
             #expect(matches == (change == "unchanged"))
         }
     }

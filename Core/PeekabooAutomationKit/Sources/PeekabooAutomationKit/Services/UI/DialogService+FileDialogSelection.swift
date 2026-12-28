@@ -122,8 +122,9 @@ extension DialogService {
         // 同じ AX 行が別のファイルに再利用される。空の選択でも現在地が変わり得る。
         guard try await matchesTarget(items.first) else { return false }
         let current = try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget)
-        guard current == items else { return false }
-        return try await matchesTarget(current.first)
+        guard current == items, try await matchesTarget(current.first) else { return false }
+        // URL の再取得中に選択が変わっても、元の行やパネルからは同じ URL が読める。
+        return try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget) == items
     }
 
     private func panelLocationMatches(

@@ -166,6 +166,9 @@ extension DialogSplitOpenPanelTests {
         "replaceField",
         "beforeReturn",
         "lateSaveField",
+        "pathReadTimeout",
+        "pathReadFailure",
+        "pathReadInvalidType",
     ])
     func `Handle file dialog refuses a foreign sheet before the next mutation`(scenario: String) async throws {
         let disclosure = Fixture.element(role: "AXDisclosureTriangle", name: "Show Details")
@@ -229,6 +232,24 @@ extension DialogSplitOpenPanelTests {
             }
             return Self.readAttribute(element, name)
         }
+        var pathReads = 0
+        let readsPath = ["pathReadTimeout", "pathReadFailure", "pathReadInvalidType"].contains(scenario)
+        if readsPath {
+            io.buttons.dispatchRead = { element, name, timeout in
+                guard element == field, name == "AXValue" else { return Self.readAttribute(element, name) }
+                pathReads += 1
+                #expect(inputs == 4)
+                #expect(timeout > 0 && timeout <= 0.05)
+                if scenario == "pathReadFailure" {
+                    return (nil, .cannotComplete)
+                }
+                if scenario == "pathReadInvalidType" {
+                    return (NSNumber(value: 1), .success)
+                }
+                let budget = try DialogOperationDeadline.resolve(operationName: "Go to Folder")
+                throw budget.timeoutError
+            }
+        }
         io.buttons.press = { _, button, _ in
             pressed.append(button)
             return .confirmedNoChange()
@@ -257,6 +278,7 @@ extension DialogSplitOpenPanelTests {
         } catch let failure as DesktopActionFailure {
             #expect(!failure.message.contains("retain the requested path"))
         }
+        #expect(pathReads == (readsPath ? 1 : 0))
         let expectedInputs = Self.expectedInputs(scenario)
         #expect(inputs == expectedInputs)
         #expect(pressed == (expectedInputs >= 2 ? [disclosure] : []))
@@ -273,7 +295,7 @@ extension DialogSplitOpenPanelTests {
         case "expand": 1
         case "afterExpansion", "unknownSheet", "saveSheet", "saveField": 2
         case "replaceSheet", "replaceField": 3
-        case "beforeReturn", "lateSaveField": 4
+        case "beforeReturn", "lateSaveField", "pathReadTimeout", "pathReadFailure", "pathReadInvalidType": 4
         default: -1
         }
     }

@@ -79,7 +79,11 @@ struct DialogServiceGoToFolderTests {
             #expect(observed != "/tmp/target")
             #expect(failure.outcome.dispatchState == .none)
         }
-        #expect(trace.events == ["released", "input", "focus", "read"])
+        var expected = ["released", "input", "focus", "read"]
+        if observed == "/tmp/target" {
+            expected.append("focus")
+        }
+        #expect(trace.events == expected)
         #expect(driver.events == (observed == "/tmp/target" ? [.tapKey(.return, modifiers: [])] : []))
     }
 
@@ -147,9 +151,41 @@ struct DialogServiceGoToFolderTests {
         #expect(driver.events == (observed == path ? [open, .tapKey(.return, modifiers: [])] : [open]))
         var expected = ["input", "released", "input", "focus", path, "released", "input", "focus", "read"]
         if observed == path {
-            expected.append("released")
+            expected += ["focus", "released"]
         }
         #expect(trace.events == expected)
+    }
+
+    @Test(arguments: [false, true])
+    func `Losing focus during an exact path read prevents Return`(sheet: Bool) async throws {
+        let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)
+        let service = DialogService(syntheticInputDriver: driver)
+        let path = "/tmp/target"
+        let trace = Trace()
+        func read() -> String? {
+            trace.events.append("lost focus")
+            return path
+        }
+        func requireFocus() throws {
+            guard trace.events.isEmpty else { throw Self.focusLost }
+        }
+        do {
+            let boundary: FileDialogInput.Boundary = { _ in }
+            try await FileDialogInput.$boundary.withValue(boundary) {
+                if sheet {
+                    let field = DialogService.GoToFolderField(write: { _ in .confirmedNoChange() }, read: { read() })
+                    _ = try await service.performGoToFolderKeyboardNavigation(
+                        path: path, beforeInput: requireFocus, pathField: { field }, reassertFocus: { nil })
+                } else {
+                    _ = try await service.commitPathTextField(path: path, requireFocus: requireFocus, read: read)
+                }
+            }
+            Issue.record("Expected refusal after focus loss")
+        } catch let failure as DesktopActionFailure {
+            #expect(failure.outcome.retrySafety == (sheet ? .unsafe : .safe))
+        }
+        #expect(trace.events == ["lost focus"])
+        #expect(driver.events == (sheet ? [.hotkey(keys: ["cmd", "shift", "g"], holdDuration: 0.05)] : []))
     }
 
     @Test

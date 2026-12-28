@@ -73,6 +73,17 @@ public enum MoltInputGuard {
             self.matches = matches
         }
 
+        func validate(receiver: any AutomationElementRepresenting) throws {
+            // 前面が変わらなくても、スナップショットから解決した AX 要素は別窓に属し得る。
+            guard !self.rejected, let identity = receiver.focusedElementIdentity,
+                  identity.processIdentifier == self.target.pid, identity.windowID == Int(self.target.id)
+            else {
+                self.rejected = true
+                throw Rejected()
+            }
+            try self.validate()
+        }
+
         public func validate(at point: CGPoint? = nil, focusing id: CGWindowID? = nil) throws {
             try Task.checkCancellation()
             // focus 自身が前面を変える。最初の送出後だけ、元の窓から指定窓への遷移を許す。
