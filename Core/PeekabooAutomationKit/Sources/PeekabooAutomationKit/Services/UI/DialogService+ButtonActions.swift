@@ -22,6 +22,31 @@ extension DialogService {
     struct ButtonAccess {
         var copy: @Sendable (DialogAXReadIdentity, String) -> DialogHierarchyReader.AttributeRead = PanelAttributes.copy
         var read: (@MainActor (Element, String) -> DialogHierarchyReader.AttributeRead)?
+        var dispatchRead: (@MainActor (Element, String, Float) throws -> DialogHierarchyReader.AttributeRead)?
+
+        @MainActor
+        func dispatchAttribute(_ button: Element, _ name: String, budget: DialogOperationDeadline) throws
+            -> DialogHierarchyReader.AttributeRead
+        {
+            try budget.check()
+            // 探索と同じ 50ms を上限に、同期 AX 通信ごとに残り時間を取り直す。
+            let timeout = min(0.05, Float(budget.remainingSeconds))
+            guard timeout > 0 else { throw budget.timeoutError }
+            if let dispatchRead {
+                return try dispatchRead(button, name, timeout)
+            }
+            if let read {
+                if name == "AXEnabled" {
+                    // 注入された読取ではキャッシュだけを使い、実機への照会に戻らない。
+                    guard case let .bool(enabled)? = button.attributes?[name] else { return (nil, .noValue) }
+                    return (NSNumber(value: enabled), .success)
+                }
+                return read(button, name)
+            }
+            return try button.withMessagingTimeout(timeout) { bounded in
+                self.copy(DialogAXReadIdentity(element: bounded.underlyingElement), name)
+            }
+        }
 
         @MainActor
         func attributes(
@@ -113,7 +138,7 @@ extension DialogService {
         let targetButton: Element
         let resolvedButtonTitle: String
         let resolvedButtonIdentifier: String?
-        let expected: OpenButton?
+        let expected: (action: OpenButton, budget: DialogOperationDeadline)?
 
         if FileDialogInput.boundary != nil {
             guard let execution, let selectedFile else {
@@ -122,7 +147,6 @@ extension DialogService {
             let (target, initial) = try await self.readOpenButton(
                 in: buttons, requested: buttonText, execution: execution, access: access)
             targetButton = target
-            expected = initial
             resolvedButtonTitle = initial.title
             resolvedButtonIdentifier = initial.identifier
             // 探索や選択反映の待機は済んでいる。表示確認の間に選択やボタンが変われば押さない。
@@ -134,6 +158,7 @@ extension DialogService {
             guard Self.sameElement(button, targetButton), action == initial
             else { throw self.targetUnavailable("Open panel button changed before dispatch.") }
             let budget = try DialogOperationDeadline.resolve(operationName: "file selection recheck")
+            expected = (initial, budget)
             guard try await self.fileDialogHasSelectedFile(
                 selectedFile, in: dialog, execution: execution, budget: budget)
             else { throw DialogError.fileSelectionNotVerified(path: selectedFile) }
@@ -149,19 +174,23 @@ extension DialogService {
 
         self.logger.debug("Clicking button: \(resolvedButtonTitle)")
         try access.focus(self, execution)
-        if execution != nil, targetButton.isEnabled() != true {
-            throw self.targetUnavailable("The selected file-dialog button is no longer enabled.")
-        }
         // 選択の再走査中にも同じ AX 要素の役割が変わり得る。ここから押下まで await しない。
         if let expected {
-            let identity = DialogAXReadIdentity(element: targetButton.underlyingElement)
-            let attributes = try PanelAttributes(role: "AXButton") { name in
-                access.read?(targetButton, name) ?? access.copy(identity, name)
+            func read(_ name: String) throws -> DialogHierarchyReader.AttributeRead {
+                try access.dispatchAttribute(targetButton, name, budget: expected.budget)
             }
-            guard OpenButton(attributes) == expected else {
+            let (value, error) = try read("AXEnabled")
+            let enabled: Bool? = try DialogHierarchyReader.attributeValue(value, error: error)
+            guard enabled == true else {
+                throw self.targetUnavailable("The selected file-dialog button is no longer enabled.")
+            }
+            let attributes = try PanelAttributes(role: "AXButton", read: read)
+            guard OpenButton(attributes) == expected.action else {
                 throw self.targetUnavailable("Open panel button changed during selection verification.")
             }
-            try DialogOperationDeadline.current?.check()
+            try expected.budget.check()
+        } else if execution != nil, targetButton.isEnabled() != true {
+            throw self.targetUnavailable("The selected file-dialog button is no longer enabled.")
         }
         let outcome = try access.press(self, targetButton, allowGlobalFallback)
 

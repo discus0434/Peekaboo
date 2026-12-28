@@ -128,7 +128,8 @@ struct DialogSplitOpenPanelTests {
         case "browser":
             var search = Fixture.element(role: "AXTextField")
             search.attributes?["AXSubrole"] = .string("AXSearchField")
-            var sidebar = Fixture.element(role: "AXOutline")
+            let location = Fixture.element(role: "AXRow", selected: true)
+            var sidebar = Fixture.element(role: "AXOutline", children: [location])
             sidebar.attributes?["AXIdentifier"] = .string("sidebar")
             var path = Fixture.element(role: "AXGroup")
             path.attributes?["AXIdentifier"] = .string("PathBar")

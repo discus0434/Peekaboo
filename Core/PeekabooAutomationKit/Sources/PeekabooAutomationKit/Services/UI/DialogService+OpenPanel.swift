@@ -135,6 +135,11 @@ extension DialogService {
         ["AXTable", "AXOutline", "AXRow", "AXList", "AXGrid"].contains(role)
     }
 
+    /// 部分一致でファイル一覧まで除外すると、追加選択を見落としてしまう。
+    static func isSidebarOutline(role: String, identifier: String) -> Bool {
+        role == "AXOutline" && identifier.lowercased() == "sidebar"
+    }
+
     func scanPanel(
         _ execution: FileExecution,
         access: ButtonAccess,
@@ -244,7 +249,7 @@ extension DialogService {
         if evidence.subrole == "AXSearchField" {
             scan.search = true
         }
-        if evidence.role == "AXOutline", identifier.contains("sidebar") {
+        if Self.isSidebarOutline(role: evidence.role, identifier: identifier) {
             scan.sidebar = true
         }
         if identifier.contains("pathbar") || identifier.contains("path-bar") {

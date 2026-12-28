@@ -206,11 +206,34 @@ struct DialogFileDialogSelectionTests {
         #expect(fixture.deadlines.allSatisfy { $0 == fixture.deadlines.first })
     }
 
+    @Test(arguments: ["SideBar", "FileSidebarResults", ""])
+    func `Split open excludes only a sidebar outline from reported selections`(identifier: String) async throws {
+        let outline = Self.element(role: "AXOutline")
+        var target = Self.element(role: "AXRow", selected: true)
+        target.attributes?["AXURL"] = .string("file:///files/alpha.txt")
+        var extra = Self.element(role: "AXRow")
+        let location = identifier == "SideBar" ? "file:///files/" : "file:///files/extra.txt"
+        extra.attributes?["AXURL"] = .string(location)
+        let panel = Self.panel(children: [outline, target])
+        let fixture = try SelectionFixture(panel: panel)
+        fixture.panelIdentifiers[outline] = identifier
+        fixture.selectedItems[outline] = [extra]
+        let split: FileDialogInput.Boundary = { _ in }
+        try await FileDialogInput.$boundary.withValue(split) {
+            let matches = try await fixture.service().fileDialogHasSelectedFile(
+                "/files/alpha.txt", in: panel, execution: fixture.execution, budget: Self.budget())
+            #expect(matches == (identifier == "SideBar"))
+        }
+    }
+
     @Test
     func `Split open refuses an additional selected row even with a matching name`() async throws {
         let container = Self.element(role: "AXOutline")
-        let panel = Self.panel(children: [container])
+        let sidebar = Self.element(role: "AXOutline")
+        let panel = Self.panel(children: [sidebar, container])
         let fixture = try SelectionFixture(panel: panel)
+        fixture.panelIdentifiers[sidebar] = "sidebar"
+        fixture.selectedItems[sidebar] = [Self.element(role: "AXRow", name: "Downloads")]
         var target = Self.element(role: "AXRow", name: "alpha.txt")
         target.attributes?["AXURL"] = .string("file:///files/alpha.txt")
         fixture.selectedItems[container] = [target, Self.element(role: "AXRow", name: "extra.txt")]
@@ -647,6 +670,7 @@ final class SelectionFixture {
 
     let execution: DialogService.FileExecution
     var children: [Element: [Element]] = [:]
+    var panelIdentifiers: [Element: String] = [:]
     var selectedItems: [Element: [Element]] = [:]
     var deadlines: [ContinuousClock.Instant] = []
     var folderURL: (@MainActor () -> URL?)?
@@ -697,6 +721,9 @@ final class SelectionFixture {
             return DialogHierarchyNode(
                 evidence: DialogElementClassifier.evidence(for: element),
                 children: self.children[element] ?? element.children() ?? [])
+        }
+        readers.panelIdentifier = { element, _, _ in
+            self.panelIdentifiers[element] ?? element.attribute(Attribute<String>("AXIdentifier")) ?? ""
         }
         readers.selectionURL = { element, _, _ in
             if let folderURL = self.folderURL {

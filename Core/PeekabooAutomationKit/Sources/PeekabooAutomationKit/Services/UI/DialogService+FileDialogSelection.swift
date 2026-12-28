@@ -70,6 +70,14 @@ extension DialogService {
             if node.evidence.subrole == "AXSourceList" {
                 return .skipChildren
             }
+            // 階層リーダーは AXOutline の識別子を取得しない。再走査時も現在の値を読む。
+            if node.evidence.role == "AXOutline" {
+                let identifier = try await self.discoveryReaders.panelIdentifier(
+                    element, execution.target.identity.processIdentity, budget)
+                if Self.isSidebarOutline(role: node.evidence.role, identifier: identifier) {
+                    return .skipChildren
+                }
+            }
             let metadata = try await self.fileSelectionMetadata(element, execution: execution, budget: budget)
             // AXSelectedChildren と AXSelectedRows は同一行を返すことがある。
             items.formUnion(metadata.selectedItems)
