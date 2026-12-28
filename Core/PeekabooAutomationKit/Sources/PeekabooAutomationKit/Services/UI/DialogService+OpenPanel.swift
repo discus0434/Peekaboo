@@ -100,6 +100,8 @@ extension DialogService {
     struct PanelScan {
         var buttons: [(Element, PanelAttributes)] = []
         var fields: [Element] = []
+        var pathFields: [Element] = []
+        var pathFieldEnabled = false
         var disclosure: Disclosure?
         var sheet: Element?
         var sheetFields: [Element] = []
@@ -259,6 +261,11 @@ extension DialogService {
             scan.buttons.append((element, attributes))
         }
         if ["AXTextField", "AXTextArea"].contains(evidence.role) {
+            if (attributes.identifier ?? evidence.identifier) == "PathTextField" {
+                scan.pathFields.append(element)
+                scan.pathFieldEnabled = attributes.enabled == true &&
+                    !["AXSecureTextField", "AXSearchField"].contains(evidence.subrole)
+            }
             scan.fields.append(element)
         }
         if scan.disclosure == nil,

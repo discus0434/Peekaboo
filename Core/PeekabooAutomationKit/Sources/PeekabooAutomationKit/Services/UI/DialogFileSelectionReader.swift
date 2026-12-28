@@ -55,13 +55,24 @@ enum DialogFileSelectionReader {
         return try await DialogAXReadRunner.run(owner: owner, budget: budget) {
             var value: CFTypeRef?
             let error = AXUIElementCopyAttributeValue(identity.element, kAXURLAttribute as CFString, &value)
-            guard error == .success, let value else { return nil }
-            if let url = value as? URL {
-                return url
-            }
-            guard let text = value as? String else { return nil }
-            return text.hasPrefix("/") ? URL(fileURLWithPath: text) : URL(string: text)
+            return try self.decodeSelectionURL(value, error: error)
         }
+    }
+
+    static func decodeSelectionURL(_ value: CFTypeRef?, error: AXError) throws -> URL? {
+        // 読取失敗を属性なしにすると、子要素の URL だけで別の行を確定し得る。
+        guard let raw: CFTypeRef = try DialogHierarchyReader.attributeValue(value, error: error) else { return nil }
+        let url: URL? = if let text = raw as? String, text.hasPrefix("/") {
+            URL(fileURLWithPath: text)
+        } else if let text = raw as? String {
+            URL(string: text)
+        } else {
+            raw as? URL
+        }
+        guard let url, url.isFileURL, url.path.hasPrefix("/") else {
+            throw PeekabooError.accessibilityIncomplete("Open panel selection did not provide an absolute file URL.")
+        }
+        return url
     }
 
     static func readAttributes(

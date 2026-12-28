@@ -379,12 +379,30 @@ struct DialogFileDialogSelectionTests {
         }
     }
 
+    @Test(arguments: ["file:///files/alpha.txt", "file:///other/alpha.txt", ""])
+    func `Split open rechecks the URL even when the selected AX row is reused`(last: String) async throws {
+        let row = Self.element(role: "AXRow", selected: true)
+        let panel = Self.panel(children: [row])
+        let fixture = try SelectionFixture(panel: panel)
+        var first = true
+        fixture.selectionURL = {
+            defer { first = false }
+            return first ? URL(fileURLWithPath: "/files/alpha.txt") : (last.isEmpty ? nil : URL(string: last))
+        }
+        let split: FileDialogInput.Boundary = { _ in }
+        try await FileDialogInput.$boundary.withValue(split) {
+            let matches = try await fixture.service().fileDialogHasSelectedFile(
+                "/files/alpha.txt", in: panel, execution: fixture.execution, budget: Self.budget())
+            #expect(matches == (last == "file:///files/alpha.txt"))
+        }
+    }
+
     @Test(arguments: ["file:///files/", "file:///other/files/", "", "https://example.org/files"])
     func `Split open rechecks the folder after the last empty scan`(last: String) async throws {
         let panel = Self.panel(children: [])
         let fixture = try SelectionFixture(panel: panel)
         var count = 0
-        fixture.folderURL = {
+        fixture.selectionURL = {
             count += 1
             return count == 1 ? URL(fileURLWithPath: "/files") : (last.isEmpty ? nil : URL(string: last))
         }
@@ -673,7 +691,7 @@ final class SelectionFixture {
     var panelIdentifiers: [Element: String] = [:]
     var selectedItems: [Element: [Element]] = [:]
     var deadlines: [ContinuousClock.Instant] = []
-    var folderURL: (@MainActor () -> URL?)?
+    var selectionURL: (@MainActor () -> URL?)?
     var onURLRead: (@MainActor () -> Void)?
     var selectionRead: ((Element, Int, String) -> DialogHierarchyReader.AttributeRead)?
     var selectAfterReads = 0
@@ -726,8 +744,8 @@ final class SelectionFixture {
             self.panelIdentifiers[element] ?? element.attribute(Attribute<String>("AXIdentifier")) ?? ""
         }
         readers.selectionURL = { element, _, _ in
-            if let folderURL = self.folderURL {
-                return folderURL()
+            if let selectionURL = self.selectionURL {
+                return selectionURL()
             }
             let url = element.attribute(Attribute<String>("AXURL")).flatMap { URL(string: $0) }
             self.onURLRead?()

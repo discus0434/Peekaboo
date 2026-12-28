@@ -55,6 +55,26 @@ private func makeButton(offset: pid_t, title: String, identifier: String) -> Ele
 }
 
 extension DialogButtonResolutionTests {
+    @Test
+    func `only unsplit dialogs may click coordinates through the pointer fallback`() throws {
+        let driver = SelectionInputDriver()
+        let service = DialogService(syntheticInputDriver: driver)
+        let point = CGPoint(x: 140, y: 112)
+        let boundary: FileDialogInput.Boundary = { _ in }
+        do {
+            _ = try FileDialogInput.$boundary.withValue(boundary) {
+                try service.fileDialogGlobalPointerClick(at: point, operation: "click the dialog control")
+            }
+            Issue.record("Split input accepted a global pointer fallback")
+        } catch let failure as DesktopActionFailure {
+            #expect(failure.outcome.state == .refused)
+            #expect(failure.outcome.refusalReason == .operationUnsupported)
+        }
+        #expect(driver.clicks == 0)
+        _ = try service.fileDialogGlobalPointerClick(at: point, operation: "click the dialog control")
+        #expect(driver.clicks == 1)
+    }
+
     @Test(arguments: ["stable", "setup", "read", "reset", "disabled"])
     func `split dispatch bounds every final query and refuses failures`(scenario: String) async throws {
         typealias Fixture = DialogFileDialogSelectionTests

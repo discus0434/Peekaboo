@@ -103,7 +103,11 @@ extension DialogService {
         guard items.count <= 1 else { return false }
         let owner = execution.target.identity.processIdentity
         let expected = URL(fileURLWithPath: path).standardizedFileURL.path
-        if let item = items.first {
+        func matchesTarget(_ item: Element?) async throws -> Bool {
+            guard let item else {
+                guard !Self.fileDialogPath(path).isFile else { return false }
+                return try await self.panelLocationMatches(expected, in: dialog, execution: execution, budget: budget)
+            }
             var paths = Set<String>()
             _ = try await self.visitFileDialogTree(
                 from: item, execution: execution, budget: budget, maximumDepth: 4, allowRootDialog: false)
@@ -113,19 +117,13 @@ extension DialogService {
                 }
                 return .descend
             }
-            guard paths == [expected] else { return false }
-        } else {
-            guard !Self.fileDialogPath(path).isFile,
-                  try await self.panelLocationMatches(expected, in: dialog, execution: execution, budget: budget)
-            else { return false }
+            return paths == [expected]
         }
-        // 空の選択集合はフォルダを移動しても変わらない。再走査後に現在地も照合する。
-        guard try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget) == items
-        else { return false }
-        if !items.isEmpty {
-            return true
-        }
-        return try await self.panelLocationMatches(expected, in: dialog, execution: execution, budget: budget)
+        // 同じ AX 行が別のファイルに再利用される。空の選択でも現在地が変わり得る。
+        guard try await matchesTarget(items.first) else { return false }
+        let current = try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget)
+        guard current == items else { return false }
+        return try await matchesTarget(current.first)
     }
 
     private func panelLocationMatches(

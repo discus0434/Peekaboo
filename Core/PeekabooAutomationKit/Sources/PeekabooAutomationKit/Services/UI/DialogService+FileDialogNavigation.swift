@@ -64,10 +64,14 @@ extension DialogService {
         fileIsMissing: (String) -> Bool = DialogService.fileDialogFileIsMissing) async throws
         -> (navigation: FileDialogNavigationResult, selectedFile: String?)
     {
-        if let selectedFile = Self.fileToSelect(path: path, filename: filename),
+        if let file = Self.fileToSelect(path: path, filename: filename),
            try await Self.fileDialogFilenameField(in: self.fileDialogControls(
                in: dialog, execution: execution, role: "AXTextField")) == nil
         {
+            // ファイル自体がリンクでも選ぶのは元の名前。親だけを移動前に固定する。
+            let url = URL(fileURLWithPath: file)
+            let selectedFile = FileDialogInput.boundary == nil ? file : url.deletingLastPathComponent()
+                .standardizedFileURL.resolvingSymlinksInPath().appendingPathComponent(url.lastPathComponent).path
             // Go to Folder stays open on a path that does not exist, so refuse before any input.
             guard !fileIsMissing(selectedFile) else {
                 throw DialogError.fileSelectionTargetMissing(path: selectedFile)
@@ -89,7 +93,9 @@ extension DialogService {
             appName: appName,
             execution: execution)
         guard FileDialogInput.boundary != nil else { return (navigation, nil) }
-        return (navigation, target.isFile ? target.expandedPath : requestedDirectory)
+        guard target.isFile else { return (navigation, requestedDirectory) }
+        let name = URL(fileURLWithPath: target.expandedPath).lastPathComponent
+        return (navigation, URL(fileURLWithPath: requestedDirectory).appendingPathComponent(name).path)
     }
 
     func ensureDialogFocus(dialog: Element, appName: String?) async throws -> DesktopActionOutcome? {
@@ -199,7 +205,17 @@ extension DialogService {
             let pathFieldIdentifier = "PathTextField"
 
             func findPathField(in element: Element) async throws -> Element? {
-                try await self.fileDialogControls(in: element, execution: execution, role: "AXTextField")
+                if FileDialogInput.boundary != nil, let execution {
+                    let budget = try DialogOperationDeadline.resolve(operationName: "panel path field")
+                    let scan = try await self.scanPanel(execution, access: self.panelIO.buttons, budget: budget)
+                    guard scan.sheet == nil else { throw self.targetUnavailable("Unexpected sheet over path field.") }
+                    guard !scan.pathFields.isEmpty else { return nil }
+                    guard scan.pathFields.count == 1, scan.pathFieldEnabled else {
+                        throw self.targetUnavailable("Ambiguous or unavailable panel path field.")
+                    }
+                    return scan.pathFields.first
+                }
+                return try await self.fileDialogControls(in: element, execution: execution, role: "AXTextField")
                     .first(where: { field in
                         field.attribute(identifierAttribute) == pathFieldIdentifier
                     })
@@ -251,23 +267,30 @@ extension DialogService {
 
             var method = "path_textfield"
 
-            try await FileDialogInput.request()
-            if FileDialogInput.boundary != nil {
+            // 同一要素でも解放中に検索欄などに変わるため、各入力の直前に用途ごと照合する。
+            func requirePathField() async throws {
+                guard FileDialogInput.boundary != nil else { return }
                 guard let current = try await findPathField(in: dialog), Self.sameElement(current, pathField) else {
                     throw self.targetUnavailable("File panel path field changed before dispatch.")
                 }
             }
+            try await FileDialogInput.request()
+            try await requirePathField()
             try self.requireFileExecutionFocus(execution)
             try sequence.record(.outcome(self.focusTextField(pathField)))
             try await FileDialogInput.release()
             try await FileDialogInput.request()
             if FileDialogInput.boundary != nil {
+                try await requirePathField()
                 try self.requireFileExecutionFocus(execution, field: pathField)
             }
-            if let outcome = try self.setFileDialogValue(requestedDirectory, field: pathField) {
+            if let outcome = try self.panelIO.write(self, requestedDirectory, pathField) {
                 sequence.record(.outcome(outcome))
                 // Some NSSavePanel implementations don't update AXValue immediately; commit via Return below.
                 method = "path_textfield_axvalue"
+            } else if FileDialogInput.boundary != nil {
+                // キー入力中の失焦で残りの文字が別の欄に流れるため、分割時は一括代入だけ許す。
+                throw self.targetUnavailable("Panel path field cannot accept an exact path assignment.")
             } else {
                 try await FileDialogInput.release()
                 try await FileDialogInput.request()
@@ -284,12 +307,22 @@ extension DialogService {
             }
             let commit = try await self.commitPathTextField(
                 path: requestedDirectory,
-                requireFocus: { try self.requireFileExecutionFocus(execution, field: pathField) },
-                read: { pathField.rawAttributeValue(named: AXAttributeNames.kAXValueAttribute) as? String })
+                requireFocus: {
+                    try await requirePathField()
+                    try self.requireFileExecutionFocus(execution, field: pathField)
+                },
+                read: { try self.panelPathValue(pathField) })
             sequence.record(.outcome(commit))
             try await FileDialogInput.release()
             try await Task.sleep(for: .milliseconds(250))
 
+            // 分割時は Return 後に欄が消えても再送せず、確定前の選択 URL・現在地照合に任せる。
+            if FileDialogInput.boundary != nil {
+                return FileDialogNavigationResult(
+                    method: method,
+                    outcome: sequence.successResolution().outcome,
+                    targetDisposition: autoExpandedForNavigation ? .refreshAfterExpansion : .unchanged)
+            }
             let rawValue = pathField.value() as? String
             if let rawValue, !rawValue.isEmpty {
                 let actualDirectory = URL(fileURLWithPath: rawValue)
@@ -331,16 +364,22 @@ extension DialogService {
         }
     }
 
+    private func panelPathValue(_ field: Element) throws -> String? {
+        let budget = try DialogOperationDeadline.resolve(operationName: "panel path value")
+        let (value, error) = try self.panelIO.buttons.dispatchAttribute(field, "AXValue", budget: budget)
+        return error == .success ? value as? String : nil
+    }
+
     func commitPathTextField(
         path: String,
-        requireFocus: () throws -> Void,
-        read: () -> String?) async throws -> DesktopActionOutcome
+        requireFocus: @MainActor () async throws -> Void,
+        read: () throws -> String?) async throws -> DesktopActionOutcome
     {
         try await FileDialogInput.release()
         try await FileDialogInput.request()
-        try requireFocus()
+        try await requireFocus()
         // 解放中は同じ欄のまま編集できる。非分割では Return 後にしか値を公開しないパネルも許容する。
-        if FileDialogInput.boundary != nil, read() != path {
+        if FileDialogInput.boundary != nil, try read() != path {
             throw self.targetUnavailable("PathTextField did not retain the requested path.")
         }
         return try self.fileDialogGlobalInput(operation: "commit the path field") {

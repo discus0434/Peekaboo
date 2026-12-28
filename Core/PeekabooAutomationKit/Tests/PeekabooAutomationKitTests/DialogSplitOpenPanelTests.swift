@@ -390,3 +390,92 @@ extension DialogSplitOpenPanelTests {
         #expect(fixture.keyTaps == 0)
     }
 }
+
+extension DialogSplitOpenPanelTests {
+    @Test(arguments: ["writeUnavailable", "changedBeforeWrite", "changedBeforeReturn", "disabled", "committed"])
+    func `Direct path input binds the field and destination without keyboard fallback or replay`(
+        scenario: String) async throws
+    {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("folder")
+        let link = root.appendingPathComponent("link")
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        try manager.createSymbolicLink(at: link, withDestinationURL: folder)
+        try Data().write(to: folder.appendingPathComponent("alpha.txt"))
+        let destination = folder.resolvingSymlinksInPath()
+        var field = Fixture.element(role: "AXTextField")
+        field.attributes?["AXIdentifier"] = .string("PathTextField")
+        field.attributes?["AXFocused"] = .bool(true)
+        let panel = Self.panel("open", children: [
+            field,
+            Fixture.element(role: "AXButton", name: "Open"),
+            Fixture.element(role: "AXButton", name: "Cancel"),
+        ])
+        let fixture = try SelectionFixture(panel: panel)
+        let driver = SelectionInputDriver()
+        var inputs = 0
+        var writes: [String] = []
+        var readers = DialogDiscoveryReaders()
+        readers.hierarchyNode = { element, _, _ in
+            DialogHierarchyNode(
+                evidence: DialogElementClassifier.evidence(for: element), children: element.children() ?? [])
+        }
+        var io = DialogService.PanelIO()
+        io.buttons.read = { element, name in
+            if element == field {
+                if name == "AXIdentifier", (scenario == "changedBeforeWrite" && inputs >= 2) ||
+                    (scenario == "changedBeforeReturn" && inputs >= 3)
+                {
+                    return ("CommentField" as CFString, .success)
+                }
+                if name == "AXEnabled", scenario == "disabled", inputs >= 2 {
+                    return (kCFBooleanFalse, .success)
+                }
+                if name == "AXValue", driver.keyTaps == 0 {
+                    return (destination.path as CFString, .success)
+                }
+            }
+            return Self.readAttribute(element, name)
+        }
+        io.write = { _, value, target in
+            #expect(target == field)
+            writes.append(value)
+            if scenario == "writeUnavailable" {
+                return nil
+            }
+            try manager.removeItem(at: link)
+            try manager.createSymbolicLink(at: link, withDestinationURL: root)
+            return .confirmedNoChange()
+        }
+        let service = DialogService(
+            syntheticInputDriver: driver,
+            discoveryReaders: readers,
+            panelIO: io,
+            focusService: DialogDiscoveryFocusRecorder())
+        let boundary: FileDialogInput.Boundary = {
+            if $0 == .input {
+                inputs += 1
+            }
+        }
+        do {
+            let route = try await FileDialogInput.$boundary.withValue(boundary) {
+                try await service.navigateFileDialog(
+                    path: link.appendingPathComponent("alpha.txt").path,
+                    filename: nil,
+                    in: panel,
+                    ensureExpanded: true,
+                    appName: nil,
+                    execution: fixture.execution)
+            }
+            #expect(scenario == "committed")
+            #expect(route.selectedFile == destination.appendingPathComponent("alpha.txt").path)
+        } catch is DesktopActionFailure where scenario != "committed" {}
+        #expect(inputs == (["committed", "changedBeforeReturn"].contains(scenario) ? 3 : 2))
+        #expect(writes == (["disabled", "changedBeforeWrite"].contains(scenario) ? [] : [destination.path]))
+        #expect(driver.keyTaps == (scenario == "committed" ? 1 : 0))
+        #expect(driver.typed.isEmpty)
+        #expect(driver.hotkeys.isEmpty)
+    }
+}
