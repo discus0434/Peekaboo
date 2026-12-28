@@ -93,8 +93,9 @@ extension DialogService {
             appName: appName,
             execution: execution)
         guard FileDialogInput.boundary != nil else { return (navigation, nil) }
-        guard target.isFile else { return (navigation, requestedDirectory) }
-        let name = URL(fileURLWithPath: target.expandedPath).lastPathComponent
+        // 別指定のファイル名も検証対象。親だけを返すと未選択でも現在地の一致で確定できてしまう。
+        guard target.isFile || filename != nil else { return (navigation, requestedDirectory) }
+        let name = filename ?? URL(fileURLWithPath: target.expandedPath).lastPathComponent
         return (navigation, URL(fileURLWithPath: requestedDirectory).appendingPathComponent(name).path)
     }
 

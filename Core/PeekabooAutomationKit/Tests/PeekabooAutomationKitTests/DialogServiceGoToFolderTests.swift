@@ -166,7 +166,7 @@ struct DialogServiceGoToFolderTests {
             trace.events.append("lost focus")
             return path
         }
-        func requireFocus() throws {
+        @MainActor func requireFocus() throws {
             guard trace.events.isEmpty else { throw Self.focusLost }
         }
         do {
@@ -177,7 +177,10 @@ struct DialogServiceGoToFolderTests {
                     _ = try await service.performGoToFolderKeyboardNavigation(
                         path: path, beforeInput: requireFocus, pathField: { field }, reassertFocus: { nil })
                 } else {
-                    _ = try await service.commitPathTextField(path: path, requireFocus: requireFocus, read: read)
+                    _ = try await service.commitPathTextField(
+                        path: path,
+                        requireFocus: { try requireFocus() },
+                        read: { read() })
                 }
             }
             Issue.record("Expected refusal after focus loss")

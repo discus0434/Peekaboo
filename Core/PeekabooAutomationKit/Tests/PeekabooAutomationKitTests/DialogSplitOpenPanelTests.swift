@@ -414,7 +414,9 @@ extension DialogSplitOpenPanelTests {
 }
 
 extension DialogSplitOpenPanelTests {
-    @Test(arguments: ["writeUnavailable", "changedBeforeWrite", "changedBeforeReturn", "disabled", "committed"])
+    @Test(arguments: [
+        "writeUnavailable", "changedBeforeWrite", "changedBeforeReturn", "disabled", "committed", "separateName",
+    ])
     func `Direct path input binds the field and destination without keyboard fallback or replay`(
         scenario: String) async throws
     {
@@ -430,11 +432,12 @@ extension DialogSplitOpenPanelTests {
         var field = Fixture.element(role: "AXTextField")
         field.attributes?["AXIdentifier"] = .string("PathTextField")
         field.attributes?["AXFocused"] = .bool(true)
-        let panel = Self.panel("open", children: [
+        var panel = Self.panel("open", children: [
             field,
             Fixture.element(role: "AXButton", name: "Open"),
             Fixture.element(role: "AXButton", name: "Cancel"),
         ])
+        panel.attributes?["AXURL"] = .string(destination.absoluteString)
         let fixture = try SelectionFixture(panel: panel)
         let driver = SelectionInputDriver()
         var inputs = 0
@@ -481,22 +484,33 @@ extension DialogSplitOpenPanelTests {
                 inputs += 1
             }
         }
+        let separateName = scenario == "separateName"
+        let commits = scenario == "committed" || separateName
         do {
             let route = try await FileDialogInput.$boundary.withValue(boundary) {
                 try await service.navigateFileDialog(
-                    path: link.appendingPathComponent("alpha.txt").path,
-                    filename: nil,
+                    path: separateName ? link.path : link.appendingPathComponent("alpha.txt").path,
+                    filename: separateName ? "alpha.txt" : nil,
                     in: panel,
                     ensureExpanded: true,
                     appName: nil,
                     execution: fixture.execution)
             }
-            #expect(scenario == "committed")
-            #expect(route.selectedFile == destination.appendingPathComponent("alpha.txt").path)
-        } catch is DesktopActionFailure where scenario != "committed" {}
-        #expect(inputs == (["committed", "changedBeforeReturn"].contains(scenario) ? 3 : 2))
+            #expect(commits)
+            let selected = try #require(route.selectedFile)
+            #expect(selected == destination.appendingPathComponent("alpha.txt").path)
+            try await FileDialogInput.$boundary.withValue(boundary) {
+                let budget = try DialogOperationDeadline.resolve(operationName: "selection")
+                let verifier = fixture.service()
+                #expect(try await verifier.fileDialogHasSelectedFile(
+                    destination.path, in: panel, execution: fixture.execution, budget: budget))
+                #expect(try await !verifier.fileDialogHasSelectedFile(
+                    selected, in: panel, execution: fixture.execution, budget: budget))
+            }
+        } catch is DesktopActionFailure where !commits {}
+        #expect(inputs == (commits || scenario == "changedBeforeReturn" ? 3 : 2))
         #expect(writes == (["disabled", "changedBeforeWrite"].contains(scenario) ? [] : [destination.path]))
-        #expect(driver.keyTaps == (scenario == "committed" ? 1 : 0))
+        #expect(driver.keyTaps == (commits ? 1 : 0))
         #expect(driver.typed.isEmpty)
         #expect(driver.hotkeys.isEmpty)
     }
