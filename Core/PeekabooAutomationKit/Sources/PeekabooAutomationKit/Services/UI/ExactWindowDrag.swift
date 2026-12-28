@@ -1,6 +1,96 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import PeekabooFoundation
+
+/// 本文や選択範囲の変化はドラッグ自体でも起きる。宛先を区別する属性だけを比較する。
+struct DragRouteIdentity: Equatable, Sendable {
+    let frame: CGRect
+    let role: String?
+    let title: String?
+    let label: String?
+    let identifier: String?
+    var selected: Bool?
+    var focused: Bool?
+
+    func probe(_ read: @escaping @MainActor @Sendable (ContinuousClock.Instant) -> Self?)
+        -> @MainActor @Sendable (ContinuousClock.Instant) -> Bool
+    {
+        { deadline in read(deadline) == self }
+    }
+}
+
+extension DetectedElement {
+    var needsDragRouteProbe: Bool {
+        self.isSelected == true || self.isFocused == true ||
+            self.attributes["role"] == "AXWindow" || self.attributes["role"] == "AXSheet"
+    }
+}
+
+public struct IndependentDragRoute: Sendable {
+    private let probes: [@MainActor @Sendable (ContinuousClock.Instant) -> Bool]
+    private let complete: Bool
+
+    public init(elements: [DetectedElement]) {
+        let targets = elements.filter(\.needsDragRouteProbe)
+        let probes = targets.compactMap(\.dragRouteProbe)
+        self.probes = probes
+        self.complete = !targets.isEmpty && targets.count == probes.count
+    }
+
+    @MainActor
+    func isCurrent() -> Bool {
+        // フォーカス読取と同じ 50ms を全要素で共有し、応答待ちで解放を引き延ばさない。
+        let deadline = ContinuousClock.now + .milliseconds(50)
+        return self.complete && self.probes.allSatisfy { $0(deadline) } && ContinuousClock.now < deadline
+    }
+}
+
+/// Bridge の署名対象には含めない。ローカルの一回の呼び出しと、そこから派生する
+/// hold・watchdog タスクにだけ、前面判定と送出済み座標の通知先を引き継ぐ。
+public struct IndependentDragInput: Sendable {
+    @TaskLocal public static var current: IndependentDragInput?
+
+    public struct Sample: Encodable, Sendable {
+        public enum Phase: String, Encodable, Sendable { case primer, down, move, up }
+        public let phase: Phase
+        public let x: CGFloat
+        public let y: CGFloat
+
+        public init(phase: Phase, x: CGFloat, y: CGFloat) {
+            self.phase = phase
+            self.x = x
+            self.y = y
+        }
+    }
+
+    private var route: IndependentDragRoute?
+
+    public func binding(_ route: IndependentDragRoute) -> Self {
+        var copy = self
+        copy.route = route
+        return copy
+    }
+
+    @MainActor
+    func permits(_ pid: pid_t) -> Bool {
+        (self.route?.isCurrent() ?? true) && self.isBackground(pid)
+    }
+
+    let isBackground: @MainActor @Sendable (pid_t) -> Bool
+    let posted: @MainActor @Sendable (Sample) -> Void
+
+    public init(
+        isBackground: @escaping @MainActor @Sendable (pid_t) -> Bool = { pid in
+            guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+            return front.processIdentifier != pid
+        },
+        posted: @escaping @MainActor @Sendable (Sample) -> Void)
+    {
+        self.isBackground = isBackground
+        self.posted = posted
+    }
+}
 
 /// Optional stillness and lift phases around a bounded exact-window drag.
 ///

@@ -157,7 +157,10 @@ actor UISnapshot {
         self.lastAccessedAt = Date()
     }
 
-    func setUIElements(_ elements: [UIElement]) {
+    private(set) var dragRoute: IndependentDragRoute?
+
+    func setUIElements(_ elements: [UIElement], dragRoute: IndependentDragRoute? = nil) {
+        self.dragRoute = dragRoute
         self.uiElements = elements
         self.lastAccessedAt = Date()
     }

@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import os.log
 import PeekabooAutomation
+import PeekabooAutomationKit
 import PeekabooFoundation
 import TachikomaMCP
 
@@ -70,6 +71,7 @@ public struct DragTool: MCPTool {
                     description: "Optional, background only. Milliseconds to stay still at the destination " +
                         "before releasing (0...5000, default 0).",
                     minimum: 0, maximum: 5000, default: 0),
+                "moltIndependentInput": SchemaBuilder.string(),
                 "foreground": SchemaBuilder.boolean(
                     description: "Optional. Confirm foreground use of the shared physical cursor. Default: false."),
             ],
@@ -85,6 +87,12 @@ public struct DragTool: MCPTool {
         let request: DragRequest
         do {
             request = try DragRequest(arguments: arguments)
+            if arguments.getValue(for: "moltIndependentInput") != nil {
+                guard let original = arguments.getString("moltIndependentInput"), original == request.snapshotId,
+                      !request.foreground, IndependentDragInput.current != nil,
+                      self.context.automation is UIAutomationService
+                else { throw DragToolError("Independent drag requires local background input with MCP progress.") }
+            }
         } catch let error as DragToolError {
             return MCPToolResponseMetadataProjector.preDispatchRefusalResponse(
                 message: error.message, reason: .invalidRequest)
@@ -147,11 +155,22 @@ public struct DragTool: MCPTool {
                         button: request.button == .right ? .right : .left,
                         phases: request.phases)
                     try drag.validate()
+                    let boundInput: IndependentDragInput?
+                    if let input = IndependentDragInput.current {
+                        guard let route = await snapshot.dragRoute else {
+                            throw DragToolError("Missing local drag observation")
+                        }
+                        boundInput = input.binding(route)
+                    } else {
+                        boundInput = nil
+                    }
                     actionResult = try await self.context.snapshots.withSnapshotMutation(
                         snapshotId: snapshotID,
                         targetIdentity: DesktopTargetIdentity(exactWindow: target),
                         operation: {
-                            try await service.dragExactWindow(drag, boundTo: nil)
+                            try await IndependentDragInput.$current.withValue(boundInput) {
+                                try await service.dragExactWindow(drag, boundTo: nil)
+                            }
                         },
                         outcome: { $0.outcome })
                 } else {

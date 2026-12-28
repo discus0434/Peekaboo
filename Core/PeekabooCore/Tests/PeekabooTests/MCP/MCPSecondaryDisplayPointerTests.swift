@@ -40,6 +40,24 @@ struct MCPSecondaryDisplayPointerTests {
         #expect(request.to == CGPoint(x: 100, y: -200))
     }
 
+    @Test(arguments: ["right", "RIGHT"])
+    func `independent one point drag rejects secondary down before dispatch`(_ button: String) throws {
+        let snapshot = "ps1_0123456789abcdef0123456789abcdef"
+        var fields: [String: Value] = [
+            "snapshot": .string(snapshot), "from_coords": .string("45,55"), "to_coords": .string("46,55"),
+            "steps": .int(1), "button": .string(button),
+        ]
+        let ordinary = try DragRequest(arguments: ToolArguments(value: .object(fields)))
+        #expect(ordinary.button == .right)
+        fields["moltIndependentInput"] = .string(snapshot)
+        #expect(throws: DragToolError.self) {
+            _ = try DragRequest(arguments: ToolArguments(value: .object(fields)))
+        }
+        fields["button"] = .string("left")
+        let independent = try DragRequest(arguments: ToolArguments(value: .object(fields)))
+        #expect(independent.button == .left)
+    }
+
     @Test(arguments: ["-20001,1", "1,-20001", "20001,1", "nan,1", "inf,1"])
     func `malformed or extreme foreground coordinates are refused`(_ coordinates: String) async throws {
         let automation = MockAutomationService(accessibilityGranted: true)

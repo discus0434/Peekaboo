@@ -25,6 +25,7 @@ public struct ActionTool: MCPTool {
     public var inputSchema: Value {
         SchemaBuilder.object(
             properties: [
+                "moltIndependentInput": SchemaBuilder.boolean(),
                 "on": SchemaBuilder.string(
                     description: "Opaque element ID from current `see` or `inspect_ui` output, or a query string."),
                 "action": SchemaBuilder.string(
@@ -46,6 +47,12 @@ public struct ActionTool: MCPTool {
         var effectiveSnapshotId: String?
         do {
             let request = try ActionRequest(arguments: arguments)
+            if arguments.getValue(for: "moltIndependentInput") != nil,
+               request.actionName != "AXIncrement", request.actionName != "AXDecrement"
+            {
+                throw DesktopActionFailure.preDispatchRefusal(
+                    reason: .invalidRequest, message: "Independent action requires AXIncrement or AXDecrement.")
+            }
             guard let automation = self.context.automation as? any ElementActionAutomationServiceProtocol else {
                 throw ActionToolError(
                     "action is not supported by this automation host",
@@ -72,6 +79,7 @@ public struct ActionTool: MCPTool {
             let (actionResult, invalidatedSnapshotId) = try await MCPElementActionSnapshotAuthority
                 .withConfirmedMutation(
                     snapshot: snapshot,
+                    arguments: arguments,
                     expectedTarget: expectedTarget,
                     context: self.context,
                     operation: "Action",

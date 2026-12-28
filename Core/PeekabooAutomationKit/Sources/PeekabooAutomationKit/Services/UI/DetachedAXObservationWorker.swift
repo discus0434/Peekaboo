@@ -633,7 +633,7 @@ enum DetachedAXObservationWorker {
             attributes["source"] = source
         }
 
-        state.elements.append(DetectedElement(
+        var detected = DetectedElement(
             id: elementID,
             type: elementType,
             label: self.label(for: descriptor),
@@ -641,7 +641,10 @@ enum DetachedAXObservationWorker {
             bounds: descriptor.frame,
             isEnabled: descriptor.isEnabled ?? false,
             isSelected: descriptor.isSelected,
-            attributes: attributes))
+            attributes: attributes)
+        self.bindDragRoute(
+            to: &detected, reference: element, label: descriptor.label, identifier: descriptor.identifier)
+        state.elements.append(detected)
 
         if descriptor.isFocused == true, request.source != DetectedElementRootPolicy.applicationMenuBarSource {
             state.focusedReferences[elementID] = element
@@ -691,6 +694,35 @@ enum DetachedAXObservationWorker {
 }
 
 extension DetachedAXObservationWorker {
+    static func bindDragRoute(
+        to detected: inout DetectedElement, reference element: AXUIElement, label: String?, identifier: String?)
+    {
+        guard detected.needsDragRouteProbe else { return }
+        // 同名・同じ位置の別タブを拾わない。元の AX 参照が失効した場合も停止する。
+        let reference = RetainedFocusElement(element: element)
+        let expected = DragRouteIdentity(
+            frame: detected.bounds, role: detected.attributes["role"], title: detected.attributes["title"],
+            label: label ?? detected.attributes["description"], identifier: identifier,
+            selected: detected.isSelected, focused: detected.isFocused)
+        detected.dragRouteProbe = expected.probe { deadline in
+            let element = reference.element
+            var raw: CFArray?
+            guard let timeout = Self.remainingMessagingTimeout(until: deadline),
+                  AXUIElementSetMessagingTimeout(element, timeout) == .success,
+                  AXUIElementCopyMultipleAttributeValues(
+                      element, Self.descriptorAttributeNames as CFArray, [], &raw) == .success,
+                  let values = raw as? [Any],
+                  Self.descriptorReadDisposition(error: .success, values: values) == .values,
+                  let current = Self.decodeDescriptor(
+                      Dictionary(uniqueKeysWithValues: zip(Self.descriptorAttributeNames, values))).descriptor
+            else { return nil }
+            return DragRouteIdentity(
+                frame: current.frame, role: current.role, title: current.title,
+                label: current.label ?? current.description, identifier: current.identifier,
+                selected: current.isSelected, focused: current.isFocused)
+        }
+    }
+
     private static func descriptor(of element: AXUIElement, node: Int) -> DescriptorReadResult {
         var rawValues: CFArray?
         let startedAt = AXObservationReadDiagnostics.start()

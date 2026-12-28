@@ -28,6 +28,38 @@ struct TypingFinalReceiverBindingTests {
         }
     }
 
+    @Test(arguments: ["selected", "moved", "missing", "changed", "front", "web", "ok"])
+    func `independent first character uses the observed caret and never falls back`(_ change: String) async throws {
+        let fixture = TypingReceiverFixture()
+        switch change {
+        case "selected": fixture.selections[.a] = CFRange(location: 0, length: 1)
+        case "moved": fixture.selections[.a] = CFRange(location: 0, length: 0)
+        case "missing": fixture.selections[.a] = nil
+        case "changed": fixture.values[.a] = "other"
+        case "web": fixture.routes[.a] = .web
+        default: break
+        }
+        // SHA-256 of UTF-8 "5:0:alpha" from the last observation.
+        let input = IndependentTextInput(
+            digest: "4b5b305164742717f345a3d050a00bfe917bd10af8b1681cd43405f179a7ea17",
+            processIdentifier: TypingReceiverFixture.processIdentifier,
+            isBackground: { _ in
+                fixture.backgroundChecks += 1
+                return change != "front" || fixture.backgroundChecks == 1
+            })
+        try await IndependentTextInput.$current.withValue(input) {
+            if change == "ok" {
+                _ = try await fixture.run([.text("x")])
+                #expect(fixture.values[.a] == "alphax")
+            } else {
+                await self.expectRefusal { _ = try await fixture.run([.text("x")]) }
+                #expect(fixture.textWrites.isEmpty)
+                #expect(fixture.selectionWrites.isEmpty)
+            }
+            #expect(fixture.events.isEmpty)
+        }
+    }
+
     @Test(arguments: [UIInputStrategy.actionFirst, .actionOnly], Payload.allCases)
     func `native typing refuses a sibling selected after receipt validation`(
         strategy: UIInputStrategy,
@@ -376,6 +408,7 @@ private final class TypingReceiverFixture {
     var selectionWrites: [Receiver] = []
     var events: [String] = []
     var eventPermissionGranted = true
+    var backgroundChecks = 0
     var eventPermissionChecks = 0
     var values: [Receiver: String] = [.a: "alpha", .b: "bravo"]
     var selections: [Receiver: CFRange] = [

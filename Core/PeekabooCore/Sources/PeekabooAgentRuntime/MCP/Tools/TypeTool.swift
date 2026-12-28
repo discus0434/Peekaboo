@@ -40,6 +40,7 @@ public struct TypeTool: MCPTool {
     public var inputSchema: Value {
         let backgroundOnly = self.context.executionPolicy == .backgroundOnly
         var properties: [String: Value] = [
+            "moltIndependentInput": SchemaBuilder.string(),
             "text": SchemaBuilder.string(description: "The text to type."),
             "on": SchemaBuilder.string(
                 description: backgroundOnly
@@ -105,7 +106,16 @@ public struct TypeTool: MCPTool {
         let mutationTracker = TypeMutationTracker()
         do {
             let request = try self.parseRequest(arguments: arguments)
-            return try await self.performType(request: request, mutationTracker: mutationTracker)
+            let digest = arguments.getString("moltIndependentInput")
+            if arguments.getValue(for: "moltIndependentInput") != nil {
+                // TaskLocal は Bridge を越えない。再フォーカス・消去・複数文字にも流用しない。
+                guard self.context.automation is UIAutomationService, digest?.utf8.count == 64,
+                      !request.foreground, !request.clearField, !request.target.hasTarget,
+                      request.elementId == nil, request.coordinateText == nil,
+                      request.snapshotId != nil, request.text?.unicodeScalars.count == 1
+                else { throw TypeToolValidationError("Invalid independent typing request") }
+            }
+            return try await self.performType(request: request, digest: digest, mutationTracker: mutationTracker)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as TypeToolValidationError {
@@ -244,6 +254,7 @@ extension TypeTool {
     @MainActor
     private func performType(
         request: TypeRequest,
+        digest: String?,
         mutationTracker: TypeMutationTracker) async throws -> ToolResponse
     {
         let automation = self.context.automation
@@ -283,21 +294,29 @@ extension TypeTool {
             requiresCompositeTypeDelivery: Self.requiresCompositeTypeDelivery(actions),
             automation: automation)
 
-        let input = try await self.context.snapshots.withSnapshotMutation(
-            snapshotId: effectiveSnapshotId,
-            targetIdentity: plannedTarget?.exactWindow.map { DesktopTargetIdentity(exactWindow: $0) },
-            operation: {
-                try await self.performOrdinaryType(
-                    request: request,
-                    actions: actions,
-                    preparedTarget: TypePreparedTarget(
-                        elementContext: targetContext,
-                        automationTarget: plannedTarget,
-                        snapshotID: effectiveSnapshotId),
-                    startedAt: startTime,
-                    mutationTracker: mutationTracker)
-            },
-            outcome: { $0.sequenceResolution.outcome })
+        let independent = try digest.map { digest in
+            guard let window = plannedTarget?.exactWindow else {
+                throw TypeToolValidationError("Independent typing requires an exact window")
+            }
+            return IndependentTextInput(digest: digest, processIdentifier: window.identity.ownerProcessIdentifier)
+        }
+        let input = try await IndependentTextInput.$current.withValue(independent) {
+            try await self.context.snapshots.withSnapshotMutation(
+                snapshotId: effectiveSnapshotId,
+                targetIdentity: plannedTarget?.exactWindow.map { DesktopTargetIdentity(exactWindow: $0) },
+                operation: {
+                    try await self.performOrdinaryType(
+                        request: request,
+                        actions: actions,
+                        preparedTarget: TypePreparedTarget(
+                            elementContext: targetContext,
+                            automationTarget: plannedTarget,
+                            snapshotID: effectiveSnapshotId),
+                        startedAt: startTime,
+                        mutationTracker: mutationTracker)
+                },
+                outcome: { $0.sequenceResolution.outcome })
+        }
         return try await self.successResponse(input)
     }
 

@@ -129,6 +129,12 @@ struct TargetedTypeInputDriver {
                 try Self.requireSynthesisAllowed(strategy)
             }
         }
+        // キー送信では AX の選択範囲を送出時に固定できない。
+        guard IndependentTextInput.current == nil else {
+            throw DesktopActionFailure.preDispatchRefusal(
+                reason: .targetUnavailable,
+                message: "Independent typing requires a verified Accessibility edit.")
+        }
         try Self.performEvent(synthesis)
         return .dispatched(
             delivery: keyboardDelivery,

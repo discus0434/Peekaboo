@@ -23,6 +23,7 @@ public struct SetValueTool: MCPTool {
     public var inputSchema: Value {
         SchemaBuilder.object(
             properties: [
+                "moltIndependentInput": SchemaBuilder.boolean(),
                 "on": SchemaBuilder.string(
                     description: "Opaque element ID copied exactly from current `see` or `inspect_ui` output, " +
                         "or a query string."),
@@ -82,6 +83,7 @@ public struct SetValueTool: MCPTool {
             let (actionResult, invalidatedSnapshotId) = try await MCPElementActionSnapshotAuthority
                 .withConfirmedMutation(
                     snapshot: snapshot,
+                    arguments: arguments,
                     expectedTarget: expectedTarget,
                     context: self.context,
                     operation: "Set value",

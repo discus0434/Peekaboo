@@ -50,6 +50,7 @@ enum MCPElementActionSnapshotAuthority {
     @MainActor
     static func withConfirmedMutation(
         snapshot: UISnapshot,
+        arguments: ToolArguments? = nil,
         expectedTarget: DesktopTargetIdentity,
         context: MCPToolContext,
         operation: String,
@@ -57,11 +58,28 @@ enum MCPElementActionSnapshotAuthority {
         validateResult: (UIAutomationActionResult<ElementActionResult>) throws -> Void = { _ in }) async throws
         -> (result: UIAutomationActionResult<ElementActionResult>, invalidatedSnapshotID: String?)
     {
+        // Bridge 越しには TaskLocal が届かない。独立操作だけはローカルの実装と元の窓を必須にする。
+        let input: IndependentElementInput?
+        if let arguments, let flag = arguments.getValue(for: "moltIndependentInput") {
+            guard case .bool(true) = flag, context.automation is UIAutomationService,
+                  arguments.getString("snapshot") == snapshot.id, !snapshot.id.isEmpty,
+                  let window = try snapshot.targetReceipt().identity?.exactWindow,
+                  window.identity.processIdentity == expectedTarget.processIdentity
+            else {
+                throw DesktopActionFailure.preDispatchRefusal(
+                    reason: .runtimeIncompatible, message: "Independent AX input requires a local exact-window target.")
+            }
+            input = IndependentElementInput(pid: window.identity.ownerProcessIdentifier)
+        } else {
+            input = nil
+        }
         let result = try await context.snapshots.withSnapshotMutation(
             snapshotId: snapshot.id,
             targetIdentity: expectedTarget,
             operation: {
-                let result = try await mutate()
+                let result = try await IndependentElementInput.$current.withValue(input) {
+                    try await mutate()
+                }
                 _ = try UIAutomationActionResultSemantics.requireAcceptedOutcome(
                     result,
                     policy: .confirmed(requiring: .background),

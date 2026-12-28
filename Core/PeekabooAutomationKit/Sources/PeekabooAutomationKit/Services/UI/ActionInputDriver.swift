@@ -5,6 +5,31 @@ import CoreGraphics
 import Foundation
 import PeekabooFoundation
 
+/// 通常許可と独立操作を区別し、要素解決や読み戻しの待機後にも本人の操作を優先する。
+public struct IndependentElementInput: Sendable {
+    @TaskLocal public static var current: IndependentElementInput?
+    private let pid: pid_t
+    private let frontmost: @MainActor @Sendable () -> pid_t?
+
+    public init(pid: pid_t) {
+        self.init(pid: pid, frontmost: { NSWorkspace.shared.frontmostApplication?.processIdentifier })
+    }
+
+    init(pid: pid_t, frontmost: @escaping @MainActor @Sendable () -> pid_t?) {
+        self.pid = pid
+        self.frontmost = frontmost
+    }
+
+    @MainActor
+    func validate() throws {
+        try Task.checkCancellation()
+        guard let front = self.frontmost(), front > 0, front != self.pid else {
+            throw DesktopActionFailure.preDispatchRefusal(
+                reason: .targetUnavailable, message: "The AX target is no longer confirmed in the background.")
+        }
+    }
+}
+
 enum ActionInputUnsupportedReason: String, Codable, Equatable {
     case actionUnsupported
     case attributeUnsupported
@@ -514,6 +539,14 @@ struct ActionInputDriver: ActionInputDriving {
             causeDescription: cause.localizedDescription)
     }
 
+    /// AX 呼び出し後の cannotComplete 等は未送出を保証しない。独立クリックでは別方式で再送しない。
+    private static func mutationFailure(_ error: any Error) -> any Error {
+        if IndependentDragInput.current != nil {
+            return InputDeliveryIndeterminateError(operation: .click, causeDescription: error.localizedDescription)
+        }
+        return self.classify(error)
+    }
+
     private func performAction(
         _ actionName: String,
         on element: any AutomationElementRepresenting,
@@ -527,6 +560,7 @@ struct ActionInputDriver: ActionInputDriving {
         }
         try beforeMutation()
         try MoltInputGuard.current?.validate(receiver: element)
+        try IndependentElementInput.current?.validate()
         if actionName == AXActionNames.kAXPressAction {
             try Task.checkCancellation()
         }
@@ -542,7 +576,7 @@ struct ActionInputDriver: ActionInputDriving {
                 anchorPoint: element.anchorPoint,
                 elementRole: element.role)
         } catch {
-            throw Self.classify(error)
+            throw Self.mutationFailure(error)
         }
     }
 
@@ -570,7 +604,7 @@ struct ActionInputDriver: ActionInputDriving {
         do {
             try element.setAutomationFocused(true)
         } catch {
-            throw Self.classify(error)
+            throw Self.mutationFailure(error)
         }
         var confirmedIdentity: FocusedElementIdentity?
         guard await self.observeMutation(
@@ -766,6 +800,7 @@ struct ActionInputDriver: ActionInputDriving {
     {
         try beforeMutation()
         try MoltInputGuard.current?.validate(receiver: element)
+        try IndependentElementInput.current?.validate()
         try Task.checkCancellation()
     }
 
@@ -960,6 +995,24 @@ extension ActionInputDriver {
         }
     }
 
+    /// AX の操作可否照会中にも本人は戻れる。各書き込み直前に検査し、
+    /// unsupported と区別して後続の AX 操作やホイールへの切り替えを止める。
+    @TaskLocal static var scrollAllowed: (@MainActor @Sendable () -> Bool)?
+
+    private static func checkScroll(completed: Int) throws {
+        guard let allowed = scrollAllowed, !allowed() else { return }
+        if completed == 0 {
+            throw DesktopActionFailure.preDispatchRefusal(
+                reason: .targetUnavailable, message: "Independent AX scroll revoked before dispatch.")
+        }
+        throw DesktopActionFailure.partial(
+            delivery: Self.accessibilityActionDelivery,
+            unitCount: DesktopActionOutcome.DispatchUnitCount(completed),
+            message: "Independent AX scroll stopped after an accepted prefix",
+            hint: "Observe the target before taking another scroll action.",
+            causeDescription: "Independent AX scroll revoked")
+    }
+
     private func performScrollActions(
         element: any AutomationElementRepresenting,
         direction: PeekabooFoundation.ScrollDirection,
@@ -1014,7 +1067,9 @@ extension ActionInputDriver {
             var performed = false
             for action in actions {
                 do {
-                    _ = try self.performAction(action, on: element)
+                    _ = try self.performAction(action, on: element) {
+                        try Self.checkScroll(completed: completedPages)
+                    }
                     performedActionName = action
                     performed = true
                     completedPages += 1
@@ -1084,7 +1139,9 @@ extension ActionInputDriver {
             var completedPages = 0
             for _ in 0..<requestedPages {
                 do {
-                    _ = try self.performAction(actionName, on: scrollBar)
+                    _ = try self.performAction(actionName, on: scrollBar) {
+                        try Self.checkScroll(completed: completedPages)
+                    }
                     completedPages += 1
                 } catch let error as ActionInputError {
                     if Self.nativeMutationFailureMayHaveDispatched(error) {
@@ -1165,6 +1222,7 @@ extension ActionInputDriver {
         let requestedValue = change.requestedValue
         let alreadyMatched = requestedValue == currentValue
         if !alreadyMatched {
+            try Self.checkScroll(completed: 0)
             do {
                 try scrollBar.setAutomationValue(.double(requestedValue))
             } catch {

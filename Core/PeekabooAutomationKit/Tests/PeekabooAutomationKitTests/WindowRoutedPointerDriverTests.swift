@@ -969,6 +969,92 @@ extension WindowRoutedPointerDriverTests {
         #expect(specifications.isEmpty)
     }
 
+    @Test(arguments: [0, 1, 49])
+    @MainActor
+    func `independent wheel stops on activation without replay`(prefix: Int) async {
+        @MainActor final class State {
+            var posts = 0
+        }
+        let state = State()
+        let receipt = Self.receipt()
+        let driver = WindowRoutedPointerDriver(
+            hasPostEventAccess: { true },
+            resolveRoute: { _, _, _ in receipt },
+            routeIsCurrent: { _ in true },
+            stampWindowLocation: { _, _ in true },
+            postPublic: { _, _ in state.posts += 1 },
+            resolveTransport: { _ in .publicCGEvent },
+            applicationIsVisible: { _ in true },
+            windowIsVisible: { _ in true },
+            sleep: { _ in })
+        let input = IndependentDragInput(isBackground: { pid in pid == 42 && state.posts < prefix }, posted: { _ in })
+        do {
+            try await IndependentDragInput.$current.withValue(input) {
+                _ = try await driver.scroll(
+                    at: receipt.screenPoint, direction: .down, ticks: 50,
+                    targetProcessIdentifier: receipt.identity.ownerProcessIdentifier,
+                    targetWindowID: CGWindowID(receipt.identity.windowID),
+                    expectedWindowIdentity: receipt.identity, expectedWindowBounds: receipt.bounds)
+            }
+            Issue.record("Expected activation to stop the wheel")
+        } catch let failure as DesktopActionFailure {
+            #expect(failure.outcome.dispatchState.mutationDispatched == (prefix > 0))
+            if prefix > 0 {
+                #expect(failure.outcome.state == .partial)
+                #expect(failure.outcome.dispatchState.unitCount?.rawValue == prefix)
+                #expect(failure.outcome.retrySafety == .unsafe)
+            }
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(state.posts == prefix)
+    }
+
+    @Test(arguments: [0, 12, 28, 80])
+    @MainActor
+    func `independent click stops on activation and releases an existing down once`(delay: Int) async {
+        @MainActor final class State {
+            var front = false
+            var events: [CGEventType] = []
+        }
+        let state = State()
+        state.front = delay == 0
+        let receipt = Self.receipt()
+        let driver = WindowRoutedPointerDriver(
+            hasPostEventAccess: { true },
+            resolveRoute: { _, _, _ in receipt },
+            routeIsCurrent: { _ in true },
+            processGenerationIsCurrent: { _ in true },
+            stampWindowLocation: { _, _ in true },
+            postPublic: { event, _ in state.events.append(event.type) },
+            resolveTransport: { _ in .publicCGEvent },
+            sleep: {
+                if $0 == .milliseconds(delay) {
+                    state.front = true
+                }
+            })
+        let input = IndependentDragInput(isBackground: { _ in !state.front }, posted: { _ in })
+        do {
+            try await IndependentDragInput.$current.withValue(input) {
+                _ = try await driver.click(
+                    at: receipt.screenPoint, button: .left, count: delay == 80 ? 2 : 1,
+                    targetProcessIdentifier: receipt.identity.ownerProcessIdentifier,
+                    targetWindowID: CGWindowID(receipt.identity.windowID))
+            }
+            Issue.record("Expected activation to stop the click")
+        } catch let error as InputDeliveryIndeterminateError {
+            #expect(delay != 0)
+            #expect(error.emittedUnitCount == state.events.count)
+        } catch let failure as DesktopActionFailure {
+            #expect(delay == 0)
+            #expect(!failure.outcome.dispatchState.mutationDispatched)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        let pair: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseUp]
+        #expect(state.events == (delay == 0 ? [] : delay == 12 ? [.mouseMoved] : pair))
+    }
+
     private static func receipt() -> WindowRoutedPointerDriver.RouteReceipt {
         WindowRoutedPointerDriver.RouteReceipt(
             identity: WindowMutationIdentity(

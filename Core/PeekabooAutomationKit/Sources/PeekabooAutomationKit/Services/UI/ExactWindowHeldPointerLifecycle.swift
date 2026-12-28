@@ -1,7 +1,7 @@
 import AXorcist
 import CoreGraphics
 import Foundation
-import os.log
+import os
 import PeekabooFoundation
 
 public enum ExactWindowHeldPointerButton: String, Codable, Equatable, Sendable {
@@ -212,10 +212,12 @@ final class ExactWindowHeldPointerLifecycle {
         let owner: ExactWindowHeldPointerOwner
         let receipt: ExactWindowHeldPointerReceipt
         let expirationDeadline: ContinuousClock.Instant
+        let beginCancelled: OSAllocatedUnfairLock<Bool>
         let start: HeldPointerOneShot<StartResolution>
         let terminalSignal: HeldPointerOneShot<ExactWindowHeldPointerTerminalReason>
         let terminal: HeldPointerOneShot<TerminalResolution>
         var lifecycleTask: Task<Void, Never>?
+        var sleepTask: Task<Void, any Error>?
         var watchdogTask: Task<Void, Never>?
         var dispatch: WindowRoutedPointerDriver.HeldPointerDispatch?
         var dispatchedUnitCount = 0
@@ -313,10 +315,12 @@ final class ExactWindowHeldPointerLifecycle {
         let start = HeldPointerOneShot<StartResolution>()
         let terminalSignal = HeldPointerOneShot<ExactWindowHeldPointerTerminalReason>()
         let terminal = HeldPointerOneShot<TerminalResolution>()
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
         self.holds[token] = HoldState(
             owner: owner,
             receipt: receipt,
             expirationDeadline: expirationDeadline,
+            beginCancelled: cancelled,
             start: start,
             terminalSignal: terminalSignal,
             terminal: terminal)
@@ -329,9 +333,11 @@ final class ExactWindowHeldPointerLifecycle {
         }
         self.holds[token]?.lifecycleTask = lifecycleTask
 
+        // onCancel から MainActor に戻る前に primer の待機が終わっても、down を許可しない。
         let resolution = await withTaskCancellationHandler {
             await start.wait()
         } onCancel: {
+            cancelled.withLock { $0 = true }
             Task { @MainActor [weak self] in
                 self?.signalTerminal(token: token, reason: .callerCancelled)
             }
@@ -407,8 +413,14 @@ final class ExactWindowHeldPointerLifecycle {
     /// No suspension separates terminal admission, posting, and retained progress publication.
     func move(owner: ExactWindowHeldPointerOwner, receipt: ExactWindowHeldPointerReceipt, to point: CGPoint) throws {
         guard var hold = self.holds[receipt.token], hold.owner == owner,
-              hold.receipt == receipt, self.owners[owner]?.activeToken == receipt.token,
-              hold.terminalSignal.resolvedValue == nil, hold.completedAt == nil,
+              hold.receipt == receipt
+        else { throw ExactWindowHeldPointerLifecycleError.receiptMismatch }
+        // 移動の待機中にも監視側が解放できる。本人の復帰で終了した同じ操作を識別子の不一致と報告しない。
+        if IndependentDragInput.current != nil, let reason = hold.terminalSignal.resolvedValue {
+            throw ExactWindowHeldPointerLifecycleError.operationFailed("Held pointer stopped: \(reason.rawValue)")
+        }
+        guard self.owners[owner]?.activeToken == receipt.token, hold.terminalSignal.resolvedValue == nil,
+              hold.completedAt == nil,
               let dispatch = hold.dispatch
         else { throw ExactWindowHeldPointerLifecycleError.receiptMismatch }
         guard !Task.isCancelled else {
@@ -449,15 +461,15 @@ final class ExactWindowHeldPointerLifecycle {
             do {
                 termination = try await withTaskCancellationHandler {
                     let phases = request.phases
-                    try await self.dragHold(milliseconds: phases.holdBeforeMoveMilliseconds)
+                    try await self.dragHold(token: receipt.token, milliseconds: phases.holdBeforeMoveMilliseconds)
                     var pathStart = request.from
                     if let lift = request.liftPoint {
                         try self.move(owner: owner, receipt: receipt, to: lift)
                         pathStart = lift
-                        try await self.dragHold(milliseconds: phases.holdAfterLiftMilliseconds)
+                        try await self.dragHold(token: receipt.token, milliseconds: phases.holdAfterLiftMilliseconds)
                     }
                     for index in 1...request.steps {
-                        try await self.dragSleeper(.seconds(
+                        try await self.dragSleep(token: receipt.token, duration: .seconds(
                             Double(request.durationMilliseconds) / 1000 / Double(request.steps)))
                         let fraction = CGFloat(index) / CGFloat(request.steps)
                         let point = CGPoint(
@@ -465,16 +477,12 @@ final class ExactWindowHeldPointerLifecycle {
                             y: pathStart.y + (request.to.y - pathStart.y) * fraction)
                         try self.move(owner: owner, receipt: receipt, to: point)
                     }
-                    try await self.dragHold(milliseconds: phases.holdBeforeReleaseMilliseconds)
+                    try await self.dragHold(token: receipt.token, milliseconds: phases.holdBeforeReleaseMilliseconds)
                     try Task.checkCancellation()
-                    if let dispatch = self.holds[receipt.token]?.dispatch {
-                        switch self.pointerDriver.heldPointerRouteState(dispatch) {
-                        case .current: break
-                        case .windowChanged:
-                            self.signalTerminal(token: receipt.token, reason: .windowChanged)
-                        case .processGenerationChanged:
-                            self.signalTerminal(token: receipt.token, reason: .processGenerationChanged)
-                        }
+                    if let dispatch = self.holds[receipt.token]?.dispatch,
+                       let reason = self.routeTermination(dispatch)
+                    {
+                        self.signalTerminal(token: receipt.token, reason: reason)
                     }
                     return try await self.release(owner: owner, receipt: receipt)
                 } onCancel: {
@@ -522,9 +530,30 @@ final class ExactWindowHeldPointerLifecycle {
     }
 
     /// A zero hold sleeps not at all, so phase-free drags keep their historical sleep sequence.
-    private func dragHold(milliseconds: Int) async throws {
+    private func dragHold(token: UUID, milliseconds: Int) async throws {
         guard milliseconds > 0 else { return }
-        try await self.dragSleeper(.milliseconds(milliseconds))
+        try await self.dragSleep(token: token, duration: .milliseconds(milliseconds))
+    }
+
+    /// 監視による解放で呼び出し元のタスク全体はキャンセルせず、進行中の待機だけを起こす。
+    private func dragSleep(token: UUID, duration: Duration) async throws {
+        try Task.checkCancellation()
+        guard let signal = self.holds[token]?.terminalSignal else {
+            throw ExactWindowHeldPointerLifecycleError.receiptMismatch
+        }
+        if signal.resolvedValue == nil {
+            let sleep = Task { @MainActor in try await self.dragSleeper(duration) }
+            self.holds[token]?.sleepTask = sleep
+            defer { self.holds[token]?.sleepTask = nil }
+            let result = await sleep.result
+            if signal.resolvedValue == nil || Task.isCancelled {
+                return try result.get()
+            }
+        }
+        if IndependentDragInput.current != nil, let reason = signal.resolvedValue {
+            throw ExactWindowHeldPointerLifecycleError.operationFailed("Held pointer stopped: \(reason.rawValue)")
+        }
+        throw ExactWindowHeldPointerLifecycleError.receiptMismatch
     }
 
     private func dragInterrupted(
@@ -579,31 +608,26 @@ final class ExactWindowHeldPointerLifecycle {
         do {
             try await self.laneCoordinator.run(scope: .window(request.windowIdentity), access: .write) {
                 try await validateTarget()
-                guard hold.terminalSignal.resolvedValue == nil else {
-                    throw ExactWindowHeldPointerLifecycleError.cancelledBeforeDispatch
+                @MainActor func checkAdmission() throws {
+                    guard hold.terminalSignal.resolvedValue == nil, !hold.beginCancelled.withLock({ $0 }) else {
+                        throw ExactWindowHeldPointerLifecycleError.cancelledBeforeDispatch
+                    }
+                    guard self.ownerBindingIsCurrent(hold.owner) else {
+                        throw ExactWindowHeldPointerLifecycleError.ownerDisconnectedBeforeDispatch
+                    }
+                    guard self.monotonicNow() < hold.expirationDeadline else {
+                        throw ExactWindowHeldPointerLifecycleError.cancelledBeforeDispatch
+                    }
                 }
-                guard self.ownerBindingIsCurrent(hold.owner) else {
-                    throw ExactWindowHeldPointerLifecycleError.ownerDisconnectedBeforeDispatch
-                }
-                guard self.monotonicNow() < hold.expirationDeadline else {
-                    throw ExactWindowHeldPointerLifecycleError.cancelledBeforeDispatch
-                }
+                try checkAdmission()
                 let dispatch = try self.pointerDriver.prepareHold(
                     at: request.point,
                     button: request.button.mouseButton,
                     target: ExactWindowPointerTarget(
                         identity: request.windowIdentity,
                         bounds: request.windowBounds))
-                guard hold.terminalSignal.resolvedValue == nil else {
-                    throw ExactWindowHeldPointerLifecycleError.cancelledBeforeDispatch
-                }
-                guard self.ownerBindingIsCurrent(hold.owner) else {
-                    throw ExactWindowHeldPointerLifecycleError.ownerDisconnectedBeforeDispatch
-                }
-                guard self.monotonicNow() < hold.expirationDeadline else {
-                    throw ExactWindowHeldPointerLifecycleError.cancelledBeforeDispatch
-                }
-                let downUnits = try await self.pointerDriver.postHeldDown(dispatch)
+                try checkAdmission()
+                let downUnits = try await self.pointerDriver.postHeldDown(dispatch, checkAdmission: checkAdmission)
                 self.holds[token]?.dispatch = dispatch
                 self.holds[token]?.dispatchedUnitCount = downUnits
                 hold.start.resolve(.started(hold.receipt, dispatchedUnitCount: downUnits))
@@ -624,7 +648,10 @@ final class ExactWindowHeldPointerLifecycle {
             let failure = self.startFailure(error)
             if hold.start.resolve(.failed(failure)) {
                 completedReason = hold.terminalSignal.resolvedValue ?? self.preDispatchTerminalReason(hold: hold)
-                if let completedReason {
+                if case let .action(action) = failure, action.outcome.dispatchState.mutationDispatched {
+                    // primer だけでも送出済み。disconnect 側にも未送出とは返さない。
+                    completedTerminal = .failed(action)
+                } else if let completedReason {
                     completedTerminal = .terminated(ExactWindowHeldPointerTermination(
                         receipt: hold.receipt,
                         reason: completedReason,
@@ -695,20 +722,34 @@ final class ExactWindowHeldPointerLifecycle {
                 self.signalTerminal(token: token, reason: .expired)
                 return
             }
-            switch self.pointerDriver.heldPointerRouteState(dispatch) {
-            case .current:
-                continue
-            case .windowChanged:
-                self.signalTerminal(token: token, reason: .windowChanged)
-            case .processGenerationChanged:
-                self.signalTerminal(token: token, reason: .processGenerationChanged)
+            if let reason = self.routeTermination(dispatch) {
+                self.signalTerminal(token: token, reason: reason)
+                return
             }
-            return
+        }
+    }
+
+    private func routeTermination(
+        _ dispatch: WindowRoutedPointerDriver.HeldPointerDispatch) -> ExactWindowHeldPointerTerminalReason?
+    {
+        switch self.pointerDriver.heldPointerRouteState(dispatch) {
+        case .current:
+            // 長押し中は次の移動を待たず、通常の終了経路に解放を任せる。
+            if let input = IndependentDragInput.current,
+               !input.permits(dispatch.receipt.identity.ownerProcessIdentifier)
+            {
+                return .revoked
+            }
+            return nil
+        case .windowChanged: return .windowChanged
+        case .processGenerationChanged: return .processGenerationChanged
         }
     }
 
     private func signalTerminal(token: UUID, reason: ExactWindowHeldPointerTerminalReason) {
-        self.holds[token]?.terminalSignal.resolve(reason)
+        if self.holds[token]?.terminalSignal.resolve(reason) == true {
+            self.holds[token]?.sleepTask?.cancel()
+        }
     }
 
     private func ownerBindingIsCurrent(_ owner: ExactWindowHeldPointerOwner) -> Bool {
@@ -773,7 +814,7 @@ final class ExactWindowHeldPointerLifecycle {
                 reason: "The original process generation disappeared; mouse-up was not sent to a recycled PID"))
         }
         do {
-            let cleanupUnits = try self.pointerDriver.postHeldRelease(dispatch)
+            let (cleanupUnits, revoked) = try self.pointerDriver.postHeldRelease(dispatch)
             let cleanupCount = DesktopActionOutcome.DispatchUnitCount(cleanupUnits)
             let outcome = DesktopActionOutcome.dispatchedUnverified(
                 delivery: .init(mechanism: .windowTargetedEvents, mode: .background),
@@ -781,7 +822,7 @@ final class ExactWindowHeldPointerLifecycle {
                 unitCount: cleanupCount)
             return .terminated(ExactWindowHeldPointerTermination(
                 receipt: hold.receipt,
-                reason: reason,
+                reason: revoked && reason == .released ? .revoked : reason,
                 cleanupOutcome: outcome,
                 lifecycleDispatchedUnitCount: downUnitCount + cleanupUnits))
         } catch {

@@ -130,6 +130,27 @@ extension ActionInputDriverTests {
 
     @MainActor
     @Test
+    func `independent AX scroll stops before the second page without fallback`() {
+        let element = ActionInputMockAutomationElement(
+            role: AXRoleNames.kAXScrollAreaRole,
+            actionNames: ["AXScrollDownByPage"])
+        do {
+            try ActionInputDriver.$scrollAllowed.withValue({ element.performedActions.isEmpty }) {
+                _ = try ActionInputDriver().tryScrollForTesting(element: element, direction: .down, pages: 50)
+            }
+            Issue.record("Expected the AX scroll to stop")
+        } catch let failure as DesktopActionFailure {
+            #expect(failure.outcome.state == .partial)
+            #expect(failure.outcome.dispatchState.unitCount == .one)
+            #expect(failure.outcome.retrySafety == .unsafe)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(element.performedActions == ["AXScrollDownByPage"])
+    }
+
+    @MainActor
+    @Test
     func `multi page scroll reports every accepted page unit`() throws {
         let element = ActionInputMockAutomationElement(
             role: AXRoleNames.kAXScrollAreaRole,

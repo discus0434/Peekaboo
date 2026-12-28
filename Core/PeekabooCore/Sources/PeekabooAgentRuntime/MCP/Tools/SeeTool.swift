@@ -355,7 +355,7 @@ public struct SeeTool: MCPTool {
             storedElements,
             viewport: observation.capture.metadata.viewport)
         self.logger.info("Detected \(elements.count) UI elements")
-        await snapshot.setUIElements(storedElements)
+        await snapshot.setUIElements(storedElements, dragRoute: IndependentDragRoute(elements: detectedElements))
         return (elements, detectedElements)
     }
 

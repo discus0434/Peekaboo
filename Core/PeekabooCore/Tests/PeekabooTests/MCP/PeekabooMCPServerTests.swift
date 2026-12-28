@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os.log
 import PeekabooAutomationKit
 import PeekabooFoundation
 import TachikomaMCP
@@ -10,6 +11,101 @@ import Testing
 @testable import PeekabooVisualizer
 
 extension PeekabooMCPServerTests {
+    @Test(arguments: ["click", "scroll"])
+    func `independent click and scroll need no progress token and reject nonboolean flags`(name: String) throws {
+        var fields: [String: Value] = [
+            "name": .string(name), "arguments": .object(["moltIndependentInput": .bool(true)]),
+        ]
+        let request = try PeekabooMCPServer.ToolCallRequest(params: .object(fields))
+        #expect(request.dragToken == nil)
+        fields["arguments"] = .object(["moltIndependentInput": .string("true")])
+        #expect(throws: MCP.MCPError.self) { _ = try PeekabooMCPServer.ToolCallRequest(params: .object(fields)) }
+    }
+
+    @Test
+    func `independent drag requires an integer token and leaves normal progress alone`() throws {
+        var fields: [String: Value] = [
+            "name": .string("drag"),
+            "arguments": .object(["snapshot": .string("A"), "moltIndependentInput": .string("A")]),
+        ]
+        #expect(throws: MCP.MCPError.self) { _ = try PeekabooMCPServer.ToolCallRequest(params: .object(fields)) }
+        fields["_meta"] = .object(["progressToken": .string("42")])
+        #expect(throws: MCP.MCPError.self) { _ = try PeekabooMCPServer.ToolCallRequest(params: .object(fields)) }
+        fields["_meta"] = .object(["progressToken": .int(42)])
+        let request = try PeekabooMCPServer.ToolCallRequest(params: .object(fields))
+        #expect(request.dragToken == 42)
+        let sample = IndependentDragInput.Sample(phase: .move, x: -32.5, y: 80)
+        let data = try PeekabooMCPServer.dragNotification(token: 42, sequence: 3, sample: sample)
+        let value = try JSONDecoder().decode(Value.self, from: data)
+        guard case let .object(frame) = value, case let .object(params)? = frame["params"],
+              case let .string(message)? = params["message"]
+        else {
+            Issue.record("Missing progress frame")
+            return
+        }
+        #expect(frame["method"] == .string("notifications/progress"))
+        #expect(frame["id"] == nil)
+        #expect(params["progressToken"] == .int(42))
+        #expect(params["progress"] == .int(3))
+        let point = try JSONDecoder().decode(Value.self, from: Data(message.utf8))
+        #expect(point == .object(["phase": .string("move"), "x": .double(-32.5), "y": .int(80)]))
+        fields["arguments"] = .object(["snapshot": .string("B"), "moltIndependentInput": .string("A")])
+        #expect(throws: MCP.MCPError.self) { _ = try PeekabooMCPServer.ToolCallRequest(params: .object(fields)) }
+        fields["arguments"] = .object([:])
+        #expect(try PeekabooMCPServer.ToolCallRequest(params: .object(fields)).dragToken == nil)
+    }
+
+    @Test
+    func `cancelling drag interrupts a backpressured progress send`() async throws {
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let call = Task {
+            defer { signal.finish() }
+            return try await PeekabooMCPServer.withDragProgress(logger: .init(), send: { _, _ in
+                signal.yield(())
+                // SDK の EAGAIN 待ちと同じ取消可能な sleep。取消が届かない旧実装でも試験を終える。
+                try await Task.sleep(for: .seconds(2))
+                Issue.record("Progress send outlived cancellation")
+            }) { sink in
+                sink.yield(.init(phase: .up, x: 1, y: 2))
+                return .text("done")
+            }
+        }
+        var iterator = started.makeAsyncIterator()
+        let didStart = await iterator.next() != nil
+        #expect(didStart)
+        call.cancel()
+        await #expect(throws: CancellationError.self) { try await call.value }
+    }
+
+    @Test(arguments: [false, true])
+    func `drag drains posted samples through up before returning or throwing`(fails: Bool) async throws {
+        struct DragFailure: Error {}
+        let (events, log) = AsyncStream<String>.makeStream()
+        do {
+            _ = try await PeekabooMCPServer.withDragProgress(logger: .init(), send: { sequence, sample in
+                await Task.yield()
+                log.yield("\(sequence):\(sample.phase.rawValue)")
+            }) { sink in
+                sink.yield(.init(phase: .down, x: 1, y: 2))
+                sink.yield(.init(phase: .move, x: 2, y: 2))
+                sink.yield(.init(phase: .up, x: 2, y: 2))
+                if fails {
+                    throw DragFailure()
+                }
+                return .text("done")
+            }
+            #expect(!fails)
+        } catch is DragFailure {
+            #expect(fails)
+        }
+        log.finish()
+        var sent: [String] = []
+        for await event in events {
+            sent.append(event)
+        }
+        #expect(sent == ["1:down", "2:move", "3:up"])
+    }
+
     @Test(arguments: ["see", "inspect_ui"], ["AXorcist", "AXorcist (cached)", "unknown"])
     @MainActor
     func `observation cache evidence survives the real MCP wire`(toolName: String, method: String) async throws {

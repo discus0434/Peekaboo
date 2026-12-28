@@ -31,7 +31,8 @@ public actor PeekabooMCPServer {
         static let name = CallTool.name
     }
 
-    private struct ToolCallRequest {
+    struct ToolCallRequest {
+        let dragToken: Int?
         let name: String
         let arguments: [String: Value]
 
@@ -52,10 +53,31 @@ public actor PeekabooMCPServer {
             default:
                 throw MCP.MCPError.invalidParams("Tool '\(name)' arguments must be an object")
             }
+            if name == "drag" || name == "click" || name == "scroll",
+               let flag = self.arguments["moltIndependentInput"]
+            {
+                if name == "drag" {
+                    guard case let .string(snapshot) = flag, !snapshot.isEmpty,
+                          self.arguments["snapshot"] == flag,
+                          case let .object(meta)? = fields["_meta"],
+                          case let .int(token)? = meta["progressToken"]
+                    else {
+                        throw MCP.MCPError
+                            .invalidParams("Independent drag requires its snapshot and an integer progressToken")
+                    }
+                    self.dragToken = token
+                    return
+                }
+                guard case .bool = flag else {
+                    throw MCP.MCPError.invalidParams("Independent click or scroll requires a boolean flag")
+                }
+            }
+            self.dragToken = nil
         }
     }
 
     private let fileSession = MoltDialogSession()
+    private var progressTransport: (any Transport)?
     private let server: Server
     private let toolRegistry: MCPToolRegistry
     private let logger: os.Logger
@@ -288,11 +310,83 @@ public actor PeekabooMCPServer {
             throw MCP.MCPError.invalidParams(
                 "Invalid arguments for tool '\(request.name)': \(error.localizedDescription)")
         }
-        let response = try await self.toolContext.execute(tool: tool, arguments: arguments)
+        let response: ToolResponse
+        if let token = request.dragToken {
+            guard let transport = self.progressTransport else {
+                throw MCP.MCPError.internalError("No transport for independent drag")
+            }
+            response = try await Self.withDragProgress(logger: self.logger, send: { sequence, sample in
+                let data = try Self.dragNotification(token: token, sequence: sequence, sample: sample)
+                try await transport.send(data)
+            }) { sink in
+                // post と保持状態の更新の間では suspend しない。
+                let input = IndependentDragInput { sample in sink.yield(sample) }
+                return try await IndependentDragInput.$current.withValue(input) {
+                    try await self.toolContext.execute(tool: tool, arguments: arguments)
+                }
+            }
+        } else if request.name == "click" || request.name == "scroll",
+                  arguments.getBool("moltIndependentInput") == true
+        {
+            // click・scroll も送出直前の判定を共有するが、進捗通知は drag 専用。
+            let input = IndependentDragInput(posted: { _ in })
+            response = try await IndependentDragInput.$current.withValue(input) {
+                try await self.toolContext.execute(tool: tool, arguments: arguments)
+            }
+        } else {
+            response = try await self.toolContext.execute(tool: tool, arguments: arguments)
+        }
         return Self.callToolResult(from: response, toolName: request.name)
     }
 
+    static func withDragProgress(
+        logger: os.Logger,
+        send: @escaping @Sendable (Int, IndependentDragInput.Sample) async throws -> Void,
+        operation: @Sendable (AsyncStream<IndependentDragInput.Sample>.Continuation) async throws -> ToolResponse)
+        async throws -> ToolResponse
+    {
+        let (stream, sink) = AsyncStream<IndependentDragInput.Sample>.makeStream()
+        @Sendable func write() async {
+            var sequence = 0
+            do {
+                for await sample in stream {
+                    try Task.checkCancellation()
+                    sequence += 1
+                    try await send(sequence, sample)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                // 送信失敗後の通知は保証できない。入力は再実行せず元の操作結果を返す。
+                logger.error("Drag progress transport failed: \(error.localizedDescription)")
+            }
+        }
+
+        // SDK の stdio は満杯時に sleep して再試行する。切断だけでは止まらないため、
+        // 要求取消・停止が伝わる子タスクにし、通常の操作失敗時も up まで順に送ってから応答する。
+        async let writer: Void = write()
+        let result: Result<ToolResponse, any Error>
+        do {
+            result = try await .success(operation(sink))
+        } catch {
+            result = .failure(error)
+        }
+        sink.finish()
+        await writer
+        try Task.checkCancellation()
+        return try result.get()
+    }
+
+    static func dragNotification(token: Int, sequence: Int, sample: IndependentDragInput.Sample) throws -> Data {
+        let message = try String(decoding: JSONEncoder().encode(sample), as: UTF8.self)
+        let notification: Value = .object([
+            "jsonrpc": .string("2.0"), "method": .string("notifications/progress"),
+            "params": .object(["progressToken": .int(token), "progress": .int(sequence), "message": .string(message)]),
+        ])
+        return try JSONEncoder().encode(notification)
+    }
+
     private func startServing(transport: any Transport, generation: UUID) async throws {
+        self.progressTransport = transport
         let startup = Task {
             try await Self.$toolCallServingGeneration.withValue(generation) {
                 try await self.server.start(transport: transport)
@@ -311,6 +405,7 @@ public actor PeekabooMCPServer {
             return
         }
         self.acceptsToolCalls = false
+        self.progressTransport = nil
         let calls = Array(self.activeToolCalls.values)
         for call in calls {
             call.cancel()
