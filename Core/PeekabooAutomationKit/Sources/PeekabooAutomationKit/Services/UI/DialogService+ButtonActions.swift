@@ -73,10 +73,10 @@ extension DialogService {
         nonisolated static func matchesDefault(
             _ result: DialogHierarchyReader.AttributeRead,
             button: DialogAXReadIdentity,
-            preparingNativePanel: Bool = false) -> Bool
+            nativeOKButton: Bool) -> Bool
         {
-            // 未選択の NSOpenPanel は無効な OKButton を既定として返さない。確定経路では必ず実体を照合する。
-            if preparingNativePanel, result.error == .noValue {
+            // NSOpenPanel は選択後も既定値が空になる。通信失敗や別の既定値は標準 ID で上書きしない。
+            if nativeOKButton, result.error == .noValue {
                 return true
             }
             guard result.error == .success, let value = result.value,
@@ -87,7 +87,7 @@ extension DialogService {
         @MainActor
         func isDefaultButton(
             _ button: Element,
-            preparingNativePanel: Bool,
+            nativeOKButton: Bool,
             execution: FileExecution,
             budget: DialogOperationDeadline) async throws
             -> Bool
@@ -99,7 +99,7 @@ extension DialogService {
                 return Self.matchesDefault(
                     read(panel, "AXDefaultButton"),
                     button: candidate,
-                    preparingNativePanel: preparingNativePanel)
+                    nativeOKButton: nativeOKButton)
             }
             let root = DialogAXReadIdentity(element: panel.underlyingElement)
             let copy = self.copy
@@ -107,7 +107,7 @@ extension DialogService {
                 Self.matchesDefault(
                     copy(root, "AXDefaultButton"),
                     button: candidate,
-                    preparingNativePanel: preparingNativePanel)
+                    nativeOKButton: nativeOKButton)
             }
         }
 
@@ -139,7 +139,6 @@ extension DialogService {
     func openButton(
         in buttons: [(Element, PanelAttributes)],
         requested: String,
-        preparingPanel: Bool = false,
         execution: FileExecution,
         access: ButtonAccess,
         budget: DialogOperationDeadline) async throws -> (Element, OpenButton)
@@ -153,9 +152,13 @@ extension DialogService {
             match = (button, action)
         }
         guard let match else { throw DialogError.buttonNotFound(requested) }
+        let nativeOK = match.1.identifier == "OKButton"
+        if nativeOK, buttons.filter({ $0.1.identifier == "OKButton" }).count != 1 {
+            throw self.targetUnavailable("Open panel has multiple confirmation buttons.")
+        }
         guard try await access.isDefaultButton(
             match.0,
-            preparingNativePanel: preparingPanel && match.1.identifier == "OKButton",
+            nativeOKButton: nativeOK,
             execution: execution,
             budget: budget)
         else {
@@ -248,7 +251,11 @@ extension DialogService {
             }
             // 選択 URL を読み直す間に既定だけ変わることもある。押下前は同期・残時間内で照合する。
             let current = try access.dispatchAttribute(dialog, "AXDefaultButton", budget: expected.budget)
-            guard ButtonAccess.matchesDefault(current, button: .init(element: targetButton.underlyingElement)) else {
+            guard ButtonAccess.matchesDefault(
+                current,
+                button: .init(element: targetButton.underlyingElement),
+                nativeOKButton: attributes.identifier == "OKButton")
+            else {
                 throw self.targetUnavailable("Open panel default button changed before dispatch.")
             }
             try access.focus(self, execution)

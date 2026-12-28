@@ -40,7 +40,6 @@ struct DialogSplitOpenPanelTests {
         let panel = Self.panel(scenario, children: controls)
         let fixture = try SelectionFixture(panel: panel)
         let service = fixture.service()
-        var selecting = true
         var requests = 0
         var pressed: [Element] = []
         let boundary: FileDialogInput.Boundary = { phase in
@@ -51,7 +50,7 @@ struct DialogSplitOpenPanelTests {
         let access = DialogService.ButtonAccess(
             read: { element, name in
                 if element == panel, name == "AXDefaultButton" {
-                    return scenario == "pair" && selecting ? (nil, .noValue) : (open.underlyingElement, .success)
+                    return scenario == "pair" ? (nil, .noValue) : (open.underlyingElement, .success)
                 }
                 if element == extra {
                     return Self.extraAttribute(scenario, name: name)
@@ -89,7 +88,6 @@ struct DialogSplitOpenPanelTests {
                     _ = try await service.commitPathTextField(
                         path: "/files", requireFocus: {}, read: { "/files" })
                     try await FileDialogInput.release()
-                    selecting = false
                     return try await service.clickButton(
                         in: panel,
                         buttonText: button,

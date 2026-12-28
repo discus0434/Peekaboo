@@ -125,7 +125,6 @@ extension DialogService {
         let (_, action) = try await self.openButton(
             in: scan.buttons,
             requested: requested,
-            preparingPanel: true,
             execution: execution,
             access: access,
             budget: budget)
