@@ -46,41 +46,6 @@ enum DialogFileSelectionReader {
     }
 
     @MainActor
-    static func evidence(
-        _ element: Element,
-        owner: ApplicationProcessIdentity,
-        budget: DialogOperationDeadline) async throws -> (DialogFileSelectionMetadata, URL?)
-    {
-        let identity = DialogAXReadIdentity(element: element.underlyingElement)
-        let (raw, url) = try await DialogAXReadRunner.run(owner: owner, budget: budget) {
-            // 同じ要素の選択状態と URL を一括要求する。AX は異なる要素間の原子性を保証しない。
-            let reads = try DialogHierarchyReader.readAttributes(
-                ["AXSelectedChildren", "AXSelectedRows", "AXSelected", "AXURL"],
-                requireBatch: true,
-                budget: budget,
-                copyAttributes: { names in
-                    var values: CFArray?
-                    let error = AXUIElementCopyMultipleAttributeValues(identity.element, names as CFArray, [], &values)
-                    return (values, error)
-                },
-                copyAttribute: { name in
-                    var value: CFTypeRef?
-                    let error = AXUIElementCopyAttributeValue(identity.element, name as CFString, &value)
-                    return (value, error)
-                })
-            let metadata = try self.readAttributes(budget: budget, split: true, includeNames: false) { name in
-                reads[name] ?? (nil, .failure)
-            }
-            guard let location = reads["AXURL"] else {
-                throw PeekabooError.accessibilityIncomplete("Missing selection URL result.")
-            }
-            return try (metadata, self.decodeSelectionURL(location.value, error: location.error))
-        }
-        return (DialogFileSelectionMetadata(
-            isSelected: raw.isSelected, names: [], selectedItems: raw.selectedItems.map { Element($0.element) }), url)
-    }
-
-    @MainActor
     static func selectionURL(
         _ element: Element,
         owner: ApplicationProcessIdentity,
@@ -113,7 +78,6 @@ enum DialogFileSelectionReader {
     static func readAttributes(
         budget: DialogOperationDeadline,
         split: Bool = FileDialogInput.boundary != nil,
-        includeNames: Bool = true,
         copyAttribute: (String) -> DialogHierarchyReader.AttributeRead) throws -> RawMetadata
     {
         func read(_ name: String) throws -> DialogHierarchyReader.AttributeRead {
@@ -123,7 +87,7 @@ enum DialogFileSelectionReader {
             return result
         }
         var names: [String] = []
-        for name in ["AXValue", "AXTitle", "AXDescription"] where includeNames {
+        for name in ["AXValue", "AXTitle", "AXDescription"] {
             let result = try read(name)
             if result.error == .success, let text = result.value as? String {
                 names.append(text)

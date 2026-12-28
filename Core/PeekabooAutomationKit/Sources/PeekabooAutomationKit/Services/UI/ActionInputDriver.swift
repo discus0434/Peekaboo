@@ -216,46 +216,28 @@ struct ActionInputDriver: ActionInputDriving {
         -> UIInputExecutionResult.Action
     {
         // Attribute reads happen before the action while the target app is still responsive.
-        let anchorPoint = MoltInputGuard.current == nil ? element.anchorPoint : nil
-        let elementRole = MoltInputGuard.current == nil ? element.role : nil
+        let anchorPoint = element.anchorPoint
+        let elementRole = element.role
 
-        // MainActor に隔離された定数は送出スレッドに渡す前に読み取る。
-        let menuAction = AXActionNames.kAXShowMenuAction
         guard let axElement = element.underlyingAXElement else {
             // In-memory test elements have no AX identity and cannot block; act synchronously.
-            return try self.performAction(menuAction, on: element)
+            return try self.performAction(AXActionNames.kAXShowMenuAction, on: element)
         }
 
-        let retained = RetainedFocusElement(element: axElement)
+        try MoltInputGuard.current?.validate(receiver: element)
         do {
-            let outcome = try await Self.dispatchShowMenu(on: element) {
-                AXUIElementPerformAction(retained.element, menuAction as CFString)
-            }
+            let outcome = try await DetachedAXActionRunner.perform(
+                action: AXActionNames.kAXShowMenuAction,
+                on: axElement,
+                gracePeriod: DetachedAXActionRunner.showMenuGracePeriod)
             return UIInputExecutionResult.Action(
                 outcome: outcome,
-                actionName: menuAction,
+                actionName: AXActionNames.kAXShowMenuAction,
                 anchorPoint: anchorPoint,
                 elementRole: elementRole)
-        } catch let error as AccessibilitySystemError {
+        } catch {
             throw Self.classify(error)
         }
-    }
-
-    static func dispatchShowMenu(
-        on element: any AutomationElementRepresenting,
-        operation: @escaping @Sendable () -> AXError) async throws -> DesktopActionOutcome
-    {
-        // Thread は TaskLocal を継承しない。送出スレッドが準備できた時点で同じ許可を再照合する。
-        guard let session = MoltInputGuard.current else {
-            return try await DetachedAXActionRunner.run(
-                gracePeriod: DetachedAXActionRunner.showMenuGracePeriod,
-                operation: operation)
-        }
-        try session.validate(receiver: element)
-        return try await DetachedAXActionRunner.run(
-            gracePeriod: DetachedAXActionRunner.showMenuGracePeriod,
-            beforeDispatch: { try session.validate(receiver: element) },
-            operation: operation)
     }
 
     func tryScroll(

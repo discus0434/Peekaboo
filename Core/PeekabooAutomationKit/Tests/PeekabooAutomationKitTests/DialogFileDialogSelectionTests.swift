@@ -305,37 +305,6 @@ struct DialogFileDialogSelectionTests {
         }
     }
 
-    @Test(arguments: ["folder", "row", "container"], [false, true])
-    func `Split open detects URL drift during the final selection scan`(kind: String, change: Bool) async throws {
-        let folder = kind == "folder"
-        let row = Self.element(role: "AXRow", selected: kind == "row")
-        let outline = Self.element(role: "AXOutline")
-        let tail = Self.element(role: "AXButton")
-        let panel = Self.panel(children: [kind == "row" ? row : outline, tail])
-        let fixture = try SelectionFixture(panel: panel)
-        if kind == "container" {
-            fixture.selectedItems[outline] = [row]
-        }
-        let path = folder ? "/files" : "/files/alpha.txt"
-        var current = path
-        var scans = 0
-        fixture.selectionURL = { URL(fileURLWithPath: current) }
-        fixture.onNode = { element in
-            guard element == tail else { return }
-            scans += 1
-            if scans == 3, change {
-                current = folder ? "/other" : "/other/alpha.txt"
-            }
-        }
-        let split: FileDialogInput.Boundary = { _ in }
-        try await FileDialogInput.$boundary.withValue(split) {
-            let matches = try await fixture.service().fileDialogHasSelectedFile(
-                path, in: panel, execution: fixture.execution, budget: Self.budget())
-            #expect(scans == 3)
-            #expect(matches == !change)
-        }
-    }
-
     @Test(arguments: ["unchanged", "replace", "add", "clear", "selectInFolder"], [1, 2])
     func `Split open rejects selection changes during URL lookup`(change: String, changeAt: Int) async throws {
         let container = Self.element(role: "AXOutline")
@@ -731,7 +700,6 @@ final class SelectionFixture {
     var selectedItems: [Element: [Element]] = [:]
     var deadlines: [ContinuousClock.Instant] = []
     var selectionURL: (@MainActor () -> URL?)?
-    var onNode: (@MainActor (Element) -> Void)?
     var onURLRead: (@MainActor () -> Void)?
     var selectionRead: ((Element, Int, String) -> DialogHierarchyReader.AttributeRead)?
     var selectAfterReads = 0
@@ -774,7 +742,6 @@ final class SelectionFixture {
     func service() -> DialogService {
         var readers = DialogDiscoveryReaders()
         readers.hierarchyNode = { element, owner, budget in
-            self.onNode?(element)
             #expect(owner == self.execution.target.identity.processIdentity)
             self.deadlines.append(budget.deadline)
             return DialogHierarchyNode(
@@ -808,12 +775,6 @@ final class SelectionFixture {
                 isSelected: metadata.isSelected,
                 names: metadata.names,
                 selectedItems: self.reads >= self.selectAfterReads ? self.selectedItems[element] ?? [] : [])
-        }
-        let readSelection = readers.fileSelection
-        let readURL = readers.selectionURL
-        readers.selectionEvidence = { element, owner, budget in
-            let url = try await readURL(element, owner, budget)
-            return try await (readSelection(element, owner, budget), url)
         }
         return DialogService(syntheticInputDriver: self.driver, discoveryReaders: readers)
     }

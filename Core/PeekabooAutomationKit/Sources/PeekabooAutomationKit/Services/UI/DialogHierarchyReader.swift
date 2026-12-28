@@ -140,9 +140,8 @@ enum DialogHierarchyReader {
         }
     }
 
-    static func readAttributes(
+    private static func readAttributes(
         _ names: [String],
-        requireBatch: Bool = false,
         budget: DialogOperationDeadline,
         copyAttributes: ([String]) -> AttributeRead,
         copyAttribute: (String) -> AttributeRead) throws -> [String: AttributeRead]
@@ -155,7 +154,7 @@ enum DialogHierarchyReader {
         } else {
             nil
         }
-        if !requireBatch, AXDescriptorReader.shouldFallbackToSingleAttributeReads(
+        if AXDescriptorReader.shouldFallbackToSingleAttributeReads(
             error: batch.error, hasExpectedValueShape: values?.count == names.count)
         {
             var reads: [String: AttributeRead] = [:]

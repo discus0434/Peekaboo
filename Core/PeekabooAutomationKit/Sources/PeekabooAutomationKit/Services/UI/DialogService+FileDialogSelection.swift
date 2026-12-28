@@ -62,11 +62,9 @@ extension DialogService {
     private func selectedFileDialogItems(
         in dialog: Element,
         execution: FileExecution,
-        budget: DialogOperationDeadline,
-        finalTarget: Element? = nil) async throws -> (items: Set<Element>, deferred: Bool)
+        budget: DialogOperationDeadline) async throws -> Set<Element>
     {
         var items = Set<Element>()
-        var deferred = false
         _ = try await self.visitFileDialogTree(from: dialog, execution: execution, budget: budget) { element, node in
             // サイドバーの選択は「開く」で渡される項目ではない。
             if node.evidence.subrole == "AXSourceList" {
@@ -80,11 +78,6 @@ extension DialogService {
                     return .skipChildren
                 }
             }
-            // 最終走査では対象だけを末尾へ回し、残りの走査中の URL 変更を取りこぼさない。
-            if element == finalTarget {
-                deferred = true
-                return element == dialog ? .descend : .skipChildren
-            }
             let metadata = try await self.fileSelectionMetadata(element, execution: execution, budget: budget)
             // AXSelectedChildren と AXSelectedRows は同一行を返すことがある。
             items.formUnion(metadata.selectedItems)
@@ -96,7 +89,7 @@ extension DialogService {
             }
             return metadata.selectedItems.isEmpty && !metadata.isSelected ? .descend : .skipChildren
         }
-        return (items, deferred)
+        return items
     }
 
     /// 解放中にフォルダや選択数を変えられる。表示名や最初の一致だけで確定しない。
@@ -106,16 +99,13 @@ extension DialogService {
         execution: FileExecution,
         budget: DialogOperationDeadline) async throws -> Bool
     {
-        let items = try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget).items
+        let items = try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget)
         guard items.count <= 1 else { return false }
         let owner = execution.target.identity.processIdentity
         let expected = URL(fileURLWithPath: path).standardizedFileURL.path
-        var providers = Set<Element>()
         func matchesTarget(_ item: Element?) async throws -> Bool {
-            providers.removeAll()
             guard let item else {
                 guard !Self.fileDialogPath(path).isFile else { return false }
-                providers.insert(dialog)
                 return try await self.panelLocationMatches(expected, in: dialog, execution: execution, budget: budget)
             }
             var paths = Set<String>()
@@ -124,7 +114,6 @@ extension DialogService {
             { element, _ in
                 if let url = try await self.discoveryReaders.selectionURL(element, owner, budget), url.isFileURL {
                     paths.insert(url.standardizedFileURL.path)
-                    providers.insert(element)
                 }
                 return .descend
             }
@@ -132,23 +121,10 @@ extension DialogService {
         }
         // 同じ AX 行が別のファイルに再利用される。空の選択でも現在地が変わり得る。
         guard try await matchesTarget(items.first) else { return false }
-        let current = try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget).items
+        let current = try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget)
         guard current == items, try await matchesTarget(current.first) else { return false }
-        let target = current.first ?? dialog
-        let final = try await self.selectedFileDialogItems(
-            in: dialog, execution: execution, budget: budget, finalTarget: target)
-        guard final.items.isSubset(of: items), final.deferred || final.items == items else { return false }
-        for provider in providers where provider != target {
-            let (_, url) = try await self.discoveryReaders.selectionEvidence(provider, owner, budget)
-            guard url?.standardizedFileURL.path == expected else { return false }
-        }
-        let (metadata, url) = try await self.discoveryReaders.selectionEvidence(target, owner, budget)
-        guard url?.standardizedFileURL.path == (providers.contains(target) ? expected : nil) else { return false }
-        if items.isEmpty {
-            return !metadata.isSelected && metadata.selectedItems.isEmpty
-        }
-        // コンテナだけが選択を公開する場合は、行の AXSelected は不要。
-        return (!final.deferred || metadata.isSelected) && Set(metadata.selectedItems).isSubset(of: items)
+        // URL の再取得中に選択が変わっても、元の行やパネルからは同じ URL が読める。
+        return try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget) == items
     }
 
     private func panelLocationMatches(
