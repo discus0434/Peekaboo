@@ -708,6 +708,10 @@ struct WindowRoutedPointerDriver {
                 }
                 throw PeekabooError.snapshotStale("Independent pointer process generation changed")
             }
+            // move 開始後の AX 照合中にも stdin が閉じる。終端 up は既存の保持側だけが送る。
+            if phase == .move {
+                try Task.checkCancellation()
+            }
             if revoked, phase == .primer {
                 throw DesktopActionFailure.preDispatchRefusal(
                     reason: .targetUnavailable,

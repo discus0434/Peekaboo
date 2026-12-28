@@ -18,6 +18,7 @@ actor EOFDrainingTransport: Transport {
     private var forwardingTask: Task<Void, Never>?
     private var drainTask: Task<Void, Never>?
     private var pendingResponseCounts: [ID: Int] = [:]
+    private var independentInputs: [UUID: Task<CallTool.Result, any Error>] = [:]
     private var reachedInputEOF = false
     private var streamFinished = false
 
@@ -68,7 +69,43 @@ actor EOFDrainingTransport: Transport {
         self.messageStream
     }
 
+    /// 通常の単発要求は EOF 後も完了させるが、独立入力の許可は stdin の寿命まで。
+    /// EOF の判定と登録を同じ actor で行い、SDK が遅れて開始した要求も送出させない。
+    func runIndependentInput(
+        _ operation: @escaping @Sendable () async throws -> CallTool.Result) async throws -> CallTool.Result
+    {
+        let interrupted = CallTool.Result(content: [
+            .text(text: "Independent input disconnected; do not retry", annotations: nil, _meta: nil),
+        ], isError: true)
+        try Task.checkCancellation()
+        guard !self.reachedInputEOF, !self.streamFinished else { return interrupted }
+        let id = UUID()
+        let input = Task {
+            try Task.checkCancellation()
+            return try await operation()
+        }
+        self.independentInputs[id] = input
+        defer { self.independentInputs[id] = nil }
+        let result = await withTaskCancellationHandler {
+            await input.result
+        } onCancel: {
+            input.cancel()
+        }
+        try Task.checkCancellation()
+        // SDK は CancellationError に応答しない。EOF では解放を待ってエラーを返し、
+        // 応答 ID を drain から外す。明示的な要求取消は上の check で従来どおり伝播する。
+        if input.isCancelled {
+            return interrupted
+        }
+        return try result.get()
+    }
+
     private func forwardMessages() async {
+        defer {
+            for input in self.independentInputs.values {
+                input.cancel()
+            }
+        }
         do {
             let upstreamStream = await self.upstream.receive()
             for try await data in upstreamStream {

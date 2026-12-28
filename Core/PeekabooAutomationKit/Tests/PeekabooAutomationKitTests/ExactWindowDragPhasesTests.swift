@@ -9,6 +9,22 @@ import Testing
 @MainActor
 struct ExactWindowDragPhasesTests {
     @Test
+    func `cancellation preparing the next move releases once at the last posted point`() async throws {
+        let recorder = TimelineRecorder()
+        let fixture = try DragPhaseFixture(recorder: recorder, cancelAtMove: 3)
+        let input = IndependentDragInput(isBackground: { _ in true }, posted: { recorder.samples.append($0) })
+        let task = Task { @MainActor in
+            try await IndependentDragInput.$current.withValue(input) {
+                try await fixture.lifecycle.drag(request: fixture.request(phases: .none), boundTo: nil)
+            }
+        }
+        await #expect(throws: DesktopActionFailure.self) { _ = try await task.value }
+        #expect(recorder.samples.map(\.phase) == [.primer, .down, .move, .move, .up])
+        #expect(recorder.points.map(\.x) == [80, 80, 100, 120, 120])
+        #expect(fixture.lifecycle.registeredOwnerCountForTesting == 0)
+    }
+
+    @Test
     func `cancelling in primer wait retains only the primer`() async throws {
         let recorder = TimelineRecorder()
         let gate = DragPhaseGate()
@@ -405,6 +421,7 @@ private struct DragPhaseFixture {
         gate: DragPhaseGate? = nil,
         primerGate: DragPhaseGate? = nil,
         watchdogGate: DragPhaseGate? = nil,
+        cancelAtMove: Int? = nil,
         generationLimit: Int = .max) throws
     {
         let bounds = CGRect(x: 10, y: 20, width: 400, height: 300)
@@ -423,6 +440,11 @@ private struct DragPhaseFixture {
             routeIsCurrent: { _ in true },
             processGenerationIsCurrent: { _ in recorder.types.count < generationLimit },
             makeEvent: { specification, point in
+                if let cancelAtMove, specification.type == .leftMouseDragged,
+                   recorder.types.filter({ $0 == .leftMouseDragged }).count + 1 == cancelAtMove
+                {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
                 recorder.preparing = specification.type
                 return CGEvent(
                     mouseEventSource: nil,

@@ -226,6 +226,13 @@ public actor PeekabooMCPServer {
         if request.name == "molt_guarded_input_v1" {
             return try await self.guardedInput(request.arguments)
         }
+        if let flag = request.arguments["moltIndependentInput"], flag != .bool(false),
+           let stdio = self.progressTransport as? EOFDrainingTransport
+        {
+            return try await stdio.runIndependentInput {
+                try await self.executeRegisteredTool(request)
+            }
+        }
         return try await self.executeRegisteredTool(request)
     }
 

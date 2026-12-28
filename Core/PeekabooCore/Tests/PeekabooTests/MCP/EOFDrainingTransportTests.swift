@@ -6,6 +6,39 @@ import Testing
 
 struct EOFDrainingTransportTests {
     @Test(.timeLimit(.minutes(1)))
+    func `EOF interrupts independent input before response drain and refuses late dispatch`() async throws {
+        let upstream = TestMCPTransport()
+        let transport = EOFDrainingTransport(wrapping: upstream)
+        try await transport.connect()
+        var messages = await transport.receive().makeAsyncIterator()
+        let request = Data(#"{"jsonrpc":"2.0","method":"tools/call","id":9}"#.utf8)
+        await upstream.deliver(request)
+        let forwarded = try await messages.next()
+        #expect(forwarded == request)
+        let started = CompletionProbe()
+        let input = Task {
+            try await transport.runIndependentInput {
+                await started.markCompleted()
+                try await Task.sleep(for: .seconds(5))
+                return CallTool.Result(content: [])
+            }
+        }
+        try #require(await waitUntilCompleted(started))
+        await upstream.finishInput()
+        #expect(try await input.value.isError == true)
+        let late = try await transport.runIndependentInput {
+            Issue.record("Input started after EOF")
+            return CallTool.Result(content: [])
+        }
+        #expect(late.isError == true)
+        let response = Data(#"{"jsonrpc":"2.0","id":9,"result":{"isError":true,"content":[]}}"#.utf8)
+        try await transport.send(response)
+        let end = try await messages.next()
+        #expect(end == nil)
+        #expect(await upstream.sentMessages == [response])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
     func `input EOF waits for the final response`() async throws {
         let upstream = TestMCPTransport()
         let transport = EOFDrainingTransport(wrapping: upstream)
