@@ -87,7 +87,7 @@ extension DialogButtonResolutionTests {
         var presses = 0
         let identity = DialogAXReadIdentity(element: button.underlyingElement)
         let access = DialogService.ButtonAccess(
-            copy: { _, name in
+            read: { _, name in
                 if name == "AXDefaultButton" {
                     return (identity.element, .success)
                 }

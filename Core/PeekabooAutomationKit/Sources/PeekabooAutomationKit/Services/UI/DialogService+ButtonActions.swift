@@ -71,27 +71,43 @@ extension DialogService {
 
         /// Import などが既定でも、補助の Choose だけが許可名に一致することがある。
         nonisolated static func matchesDefault(
-            _ result: DialogHierarchyReader.AttributeRead, button: DialogAXReadIdentity) -> Bool
+            _ result: DialogHierarchyReader.AttributeRead,
+            button: DialogAXReadIdentity,
+            preparingNativePanel: Bool = false) -> Bool
         {
+            // 未選択の NSOpenPanel は無効な OKButton を既定として返さない。確定経路では必ず実体を照合する。
+            if preparingNativePanel, result.error == .noValue {
+                return true
+            }
             guard result.error == .success, let value = result.value,
                   CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
             return CFEqual(value, button.element)
         }
 
         @MainActor
-        func isDefaultButton(_ button: Element, execution: FileExecution, budget: DialogOperationDeadline) async throws
+        func isDefaultButton(
+            _ button: Element,
+            preparingNativePanel: Bool,
+            execution: FileExecution,
+            budget: DialogOperationDeadline) async throws
             -> Bool
         {
             let panel = execution.resolution.element
             let candidate = DialogAXReadIdentity(element: button.underlyingElement)
             try budget.check()
             if let read {
-                return Self.matchesDefault(read(panel, "AXDefaultButton"), button: candidate)
+                return Self.matchesDefault(
+                    read(panel, "AXDefaultButton"),
+                    button: candidate,
+                    preparingNativePanel: preparingNativePanel)
             }
             let root = DialogAXReadIdentity(element: panel.underlyingElement)
             let copy = self.copy
             return try await DialogAXReadRunner.run(owner: execution.target.identity.processIdentity, budget: budget) {
-                Self.matchesDefault(copy(root, "AXDefaultButton"), button: candidate)
+                Self.matchesDefault(
+                    copy(root, "AXDefaultButton"),
+                    button: candidate,
+                    preparingNativePanel: preparingNativePanel)
             }
         }
 
@@ -123,6 +139,7 @@ extension DialogService {
     func openButton(
         in buttons: [(Element, PanelAttributes)],
         requested: String,
+        preparingPanel: Bool = false,
         execution: FileExecution,
         access: ButtonAccess,
         budget: DialogOperationDeadline) async throws -> (Element, OpenButton)
@@ -136,7 +153,12 @@ extension DialogService {
             match = (button, action)
         }
         guard let match else { throw DialogError.buttonNotFound(requested) }
-        guard try await access.isDefaultButton(match.0, execution: execution, budget: budget) else {
+        guard try await access.isDefaultButton(
+            match.0,
+            preparingNativePanel: preparingPanel && match.1.identifier == "OKButton",
+            execution: execution,
+            budget: budget)
+        else {
             throw self.targetUnavailable("Cannot verify the Open panel default button.")
         }
         return match
