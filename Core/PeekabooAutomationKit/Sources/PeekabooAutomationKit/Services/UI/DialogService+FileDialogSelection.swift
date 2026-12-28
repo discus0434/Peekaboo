@@ -30,6 +30,10 @@ extension DialogService {
         execution: FileExecution? = nil,
         budget: DialogOperationDeadline) async throws -> Bool
     {
+        if FileDialogInput.boundary != nil {
+            guard let execution else { return false }
+            return try await self.hasExactSelection(path, in: dialog, execution: execution, budget: budget)
+        }
         let names = Self.fileDialogSelectionNames(path: path)
         return try await self.visitFileDialogTree(from: dialog, execution: execution, budget: budget) { element, _ in
             let metadata = try await self.fileSelectionMetadata(element, execution: execution, budget: budget)
@@ -53,6 +57,85 @@ extension DialogService {
             // A container that reports its selection needs no row-by-row walk; large folders must fit the budget.
             return metadata.selectedItems.isEmpty ? .descend : .skipChildren
         }
+    }
+
+    private func selectedFileDialogItems(
+        in dialog: Element,
+        execution: FileExecution,
+        budget: DialogOperationDeadline) async throws -> Set<Element>
+    {
+        var items = Set<Element>()
+        _ = try await self.visitFileDialogTree(from: dialog, execution: execution, budget: budget) { element, node in
+            // サイドバーの選択は「開く」で渡される項目ではない。
+            if node.evidence.subrole == "AXSourceList" {
+                return .skipChildren
+            }
+            // 階層リーダーは AXOutline の識別子を取得しない。再走査時も現在の値を読む。
+            if node.evidence.role == "AXOutline" {
+                let identifier = try await self.discoveryReaders.panelIdentifier(
+                    element, execution.target.identity.processIdentity, budget)
+                if Self.isSidebarOutline(role: node.evidence.role, identifier: identifier) {
+                    return .skipChildren
+                }
+            }
+            let metadata = try await self.fileSelectionMetadata(element, execution: execution, budget: budget)
+            // AXSelectedChildren と AXSelectedRows は同一行を返すことがある。
+            items.formUnion(metadata.selectedItems)
+            if metadata.isSelected {
+                items.insert(element)
+            }
+            if items.count > 1 {
+                return .matched
+            }
+            return metadata.selectedItems.isEmpty && !metadata.isSelected ? .descend : .skipChildren
+        }
+        return items
+    }
+
+    /// 解放中にフォルダや選択数を変えられる。表示名や最初の一致だけで確定しない。
+    private func hasExactSelection(
+        _ path: String,
+        in dialog: Element,
+        execution: FileExecution,
+        budget: DialogOperationDeadline) async throws -> Bool
+    {
+        let items = try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget)
+        guard items.count <= 1 else { return false }
+        let owner = execution.target.identity.processIdentity
+        let expected = URL(fileURLWithPath: path).standardizedFileURL.path
+        func matchesTarget(_ item: Element?) async throws -> Bool {
+            guard let item else {
+                guard !Self.fileDialogPath(path).isFile else { return false }
+                return try await self.panelLocationMatches(expected, in: dialog, execution: execution, budget: budget)
+            }
+            var paths = Set<String>()
+            _ = try await self.visitFileDialogTree(
+                from: item, execution: execution, budget: budget, maximumDepth: 4, allowRootDialog: false)
+            { element, _ in
+                if let url = try await self.discoveryReaders.selectionURL(element, owner, budget), url.isFileURL {
+                    paths.insert(url.standardizedFileURL.path)
+                }
+                return .descend
+            }
+            return paths == [expected]
+        }
+        // 同じ AX 行が別のファイルに再利用される。空の選択でも現在地が変わり得る。
+        guard try await matchesTarget(items.first) else { return false }
+        let current = try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget)
+        guard current == items, try await matchesTarget(current.first) else { return false }
+        // URL の再取得中に選択が変わっても、元の行やパネルからは同じ URL が読める。
+        return try await self.selectedFileDialogItems(in: dialog, execution: execution, budget: budget) == items
+    }
+
+    private func panelLocationMatches(
+        _ expected: String,
+        in dialog: Element,
+        execution: FileExecution,
+        budget: DialogOperationDeadline) async throws -> Bool
+    {
+        let owner = execution.target.identity.processIdentity
+        guard let url = try await self.discoveryReaders.selectionURL(dialog, owner, budget) else { return false }
+        return url.isFileURL && url.standardizedFileURL.path == expected
     }
 
     func verifyFileSelection(
@@ -90,6 +173,7 @@ extension DialogService {
             buttonText: buttonText,
             allowFallbackToDefaultAction: true,
             allowGlobalFallback: true,
-            execution: execution)
+            execution: execution,
+            selectedFile: selectedFile)
     }
 }

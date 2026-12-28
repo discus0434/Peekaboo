@@ -386,7 +386,23 @@ struct SyntheticInputDriver: SyntheticInputDriving {
     }
 
     func click(at point: CGPoint, button: MouseButton = .left, count: Int = 1) throws -> DesktopActionOutcome {
-        try InputDriver.click(at: point, button: button, count: count)
+        if let session = MoltInputGuard.current, count > 1 {
+            // AXorcist の複数クリックは内部で待機するため、各 down の直前に照合できる既存のペア生成を使う。
+            let events = try UIAutomationService.makeModifierClickEvents(
+                point: point, clickType: count == 2 ? .double : .triple, modifiers: [], source: nil)
+            for index in stride(from: 0, to: events.count, by: 2) {
+                try session.validate(at: point)
+                self.eventPoster(events[index])
+                Thread.sleep(forTimeInterval: 0.01)
+                self.eventPoster(events[index + 1])
+                if index + 2 < events.count {
+                    Thread.sleep(forTimeInterval: 0.03)
+                }
+            }
+        } else {
+            try MoltInputGuard.current?.validate(at: point)
+            try InputDriver.click(at: point, button: button, count: count)
+        }
         return .dispatchedUnverified(
             delivery: .init(mechanism: .globalEvents, mode: .foreground),
             evidence: .deliveryAccepted)
@@ -440,6 +456,7 @@ struct SyntheticInputDriver: SyntheticInputDriving {
     }
 
     func move(to point: CGPoint) throws {
+        try MoltInputGuard.current?.validate(at: point)
         try InputDriver.move(to: point)
     }
 
@@ -471,6 +488,7 @@ struct SyntheticInputDriver: SyntheticInputDriving {
             throw PeekabooError.permissionDeniedEventSynthesizing
         }
         let events = try Self.makePressHoldEvents(at: point, button: button)
+        try MoltInputGuard.current?.validate(at: point)
         self.eventPoster(events.down)
         defer { self.eventPoster(events.up) }
         if duration > 0 {
@@ -506,14 +524,17 @@ struct SyntheticInputDriver: SyntheticInputDriving {
     }
 
     func type(_ text: String, delayPerCharacter: TimeInterval = 0.0) throws {
+        try MoltInputGuard.current?.validate()
         try InputDriver.type(text, delayPerCharacter: delayPerCharacter)
     }
 
     func tapKey(_ key: SpecialKey, modifiers: CGEventFlags = []) throws {
+        try MoltInputGuard.current?.validate()
         try InputDriver.tapKey(key, modifiers: modifiers)
     }
 
     func hotkey(keys: [String], holdDuration: TimeInterval = 0.1) throws {
+        try MoltInputGuard.current?.validate()
         try InputDriver.hotkey(keys: keys, holdDuration: holdDuration)
     }
 }

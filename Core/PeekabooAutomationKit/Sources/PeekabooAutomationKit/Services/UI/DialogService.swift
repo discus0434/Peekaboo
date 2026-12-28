@@ -74,6 +74,7 @@ public final class DialogService: DialogServiceProtocol {
     let feedbackClient: any AutomationFeedbackClient
     let operationLaneCoordinator: DesktopOperationLaneCoordinator
     let preparedActionStore: DialogPreparedActionStore
+    let panelIO: PanelIO
     let discoveryReaders: DialogDiscoveryReaders
     var scansAllApplicationsForDialogs: Bool {
         ProcessInfo.processInfo.environment["PEEKABOO_DIALOG_SCAN_ALL_APPS"] == "1"
@@ -97,6 +98,7 @@ public final class DialogService: DialogServiceProtocol {
         operationLaneCoordinator: DesktopOperationLaneCoordinator = .shared,
         preparedActionStore: DialogPreparedActionStore = DialogPreparedActionStore(),
         discoveryReaders: DialogDiscoveryReaders = DialogDiscoveryReaders(),
+        panelIO: PanelIO = PanelIO(),
         focusService: any DialogFocusManaging = FocusManagementService())
     {
         self.applicationService = applicationService ?? ApplicationService()
@@ -104,6 +106,7 @@ public final class DialogService: DialogServiceProtocol {
         self.syntheticInputDriver = syntheticInputDriver
         self.operationLaneCoordinator = operationLaneCoordinator
         self.preparedActionStore = preparedActionStore
+        self.panelIO = panelIO
         self.discoveryReaders = discoveryReaders
         self.focusService = focusService
         self.logger.debug("DialogService initialized")

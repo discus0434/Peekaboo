@@ -13,6 +13,27 @@ import Testing
 @testable import PeekabooAutomationKit
 
 struct ScrollServiceTargetResolutionTests {
+    @Test @MainActor
+    func `guarded smooth scroll stops at first receiver change`() async throws {
+        let synthetic = ScrollRecordingSyntheticInputDriver()
+        let service = ScrollService(syntheticInputDriver: synthetic)
+        let point = CGPoint(x: 700, y: 400)
+        let window = MoltInputGuard.Window(pid: 7, id: 5, generation: 99, bounds: nil)
+        let session = MoltInputGuard.Session(front: window, target: window, scrollPoint: point) { _, _, hit in
+            hit == point && synthetic.events.count < 2
+        }
+        await #expect(throws: (any Error).self) {
+            try await MoltInputGuard.$current.withValue(session) {
+                try await service.scroll(ScrollRequest(direction: .down, amount: 1, smooth: true, foreground: true))
+            }
+        }
+        #expect(session.rejected)
+        #expect(synthetic.events == [
+            .scroll(deltaX: 0, deltaY: -5, at: point), .scroll(deltaX: 0, deltaY: -5, at: point),
+        ])
+        #expect(MoltInputGuard.current == nil)
+    }
+
     @Test
     func `legacy scroll payload decodes as background with zero delay`() throws {
         let data = Data(#"{"direction":"down","amount":3,"target":"S1","smooth":false}"#.utf8)

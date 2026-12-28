@@ -224,6 +224,7 @@ struct ActionInputDriver: ActionInputDriving {
             return try self.performAction(AXActionNames.kAXShowMenuAction, on: element)
         }
 
+        try MoltInputGuard.current?.validate(receiver: element)
         do {
             let outcome = try await DetachedAXActionRunner.perform(
                 action: AXActionNames.kAXShowMenuAction,
@@ -342,7 +343,7 @@ struct ActionInputDriver: ActionInputDriving {
             else { return nil }
             return TextSelectionState(text: text, range: range)
         }
-        try Self.validateBeforeMutation(beforeMutation)
+        try Self.validateBeforeMutation(beforeMutation, on: element)
         guard let source = try await readState() else { throw unavailable }
         let selection: TextSelectionResult
         do {
@@ -355,11 +356,11 @@ struct ActionInputDriver: ActionInputDriving {
             on: element,
             attribute: .textSelection,
             mutation: {
-                try Self.validateBeforeMutation(beforeMutation)
+                try Self.validateBeforeMutation(beforeMutation, on: element)
                 guard let current = try await readState(), current == source || current == desired else {
                     throw unavailable
                 }
-                try Self.validateBeforeMutation(beforeMutation)
+                try Self.validateBeforeMutation(beforeMutation, on: element)
                 if current == desired {
                     return .noChange
                 }
@@ -525,6 +526,7 @@ struct ActionInputDriver: ActionInputDriving {
             throw ActionInputError.unsupported(.actionUnsupported)
         }
         try beforeMutation()
+        try MoltInputGuard.current?.validate(receiver: element)
         if actionName == AXActionNames.kAXPressAction {
             try Task.checkCancellation()
         }
@@ -564,7 +566,7 @@ struct ActionInputDriver: ActionInputDriving {
                 focusedElement: focusedElement)
         }
         let observationTarget = try await self.observationTarget(element)
-        try Self.validateBeforeMutation(beforeMutation)
+        try Self.validateBeforeMutation(beforeMutation, on: element)
         do {
             try element.setAutomationFocused(true)
         } catch {
@@ -638,7 +640,7 @@ struct ActionInputDriver: ActionInputDriving {
                             attribute: .selected, resolvedKind: .bool, readback: .bool(selectedBefore)))
                 }
                 let observationTarget = try await self.observationTarget(element)
-                try Self.validateBeforeMutation(beforeMutation)
+                try Self.validateBeforeMutation(beforeMutation, on: element)
                 try element.setAutomationSelected(requested)
                 var selectedAfter: Bool?
                 var observedIdentity: FocusedElementIdentity?
@@ -692,7 +694,7 @@ struct ActionInputDriver: ActionInputDriving {
                         legacyPresentation: NativeElementValuePresentation.describe(valueBefore)))
             }
             let observationTarget = try await self.observationTarget(element)
-            try Self.validateBeforeMutation(beforeMutation)
+            try Self.validateBeforeMutation(beforeMutation, on: element)
             try element.setAutomationValue(requested)
             var presentationAfter: String?
             var readbackAfter: ElementValueReadback?
@@ -749,7 +751,7 @@ struct ActionInputDriver: ActionInputDriving {
         matches: (AXMutationObservationSnapshot?) -> Bool) async throws -> FocusedTextKeyDispatch
     {
         let target = try await self.observationTarget(element)
-        try Self.validateBeforeMutation(beforeMutation)
+        try Self.validateBeforeMutation(beforeMutation, on: element)
         let dispatch = try await mutation()
         guard dispatch == .accessibilityValue else { return dispatch }
         guard await self.observeMutation(on: element, target: target, attribute: attribute, matches: matches) else {
@@ -758,8 +760,12 @@ struct ActionInputDriver: ActionInputDriving {
         return dispatch
     }
 
-    private static func validateBeforeMutation(_ beforeMutation: @MainActor () throws -> Void) throws {
+    private static func validateBeforeMutation(
+        _ beforeMutation: @MainActor () throws -> Void,
+        on element: any AutomationElementRepresenting) throws
+    {
         try beforeMutation()
+        try MoltInputGuard.current?.validate(receiver: element)
         try Task.checkCancellation()
     }
 

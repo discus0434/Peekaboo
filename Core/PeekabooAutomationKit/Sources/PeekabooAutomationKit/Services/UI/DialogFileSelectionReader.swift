@@ -30,8 +30,10 @@ enum DialogFileSelectionReader {
         budget: DialogOperationDeadline) async throws -> DialogFileSelectionMetadata
     {
         let identity = DialogAXReadIdentity(element: element.underlyingElement)
+        // AX ワーカーは detached なので、呼び出し元の TaskLocal はここで読む。
+        let split = FileDialogInput.boundary != nil
         let raw = try await DialogAXReadRunner.run(owner: owner, budget: budget) {
-            try self.readAttributes(budget: budget) { name in
+            try self.readAttributes(budget: budget, split: split) { name in
                 var value: CFTypeRef?
                 let error = AXUIElementCopyAttributeValue(identity.element, name as CFString, &value)
                 return (value, error)
@@ -43,37 +45,70 @@ enum DialogFileSelectionReader {
             selectedItems: raw.selectedItems.map { Element($0.element) })
     }
 
+    @MainActor
+    static func selectionURL(
+        _ element: Element,
+        owner: ApplicationProcessIdentity,
+        budget: DialogOperationDeadline) async throws -> URL?
+    {
+        let identity = DialogAXReadIdentity(element: element.underlyingElement)
+        return try await DialogAXReadRunner.run(owner: owner, budget: budget) {
+            var value: CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(identity.element, kAXURLAttribute as CFString, &value)
+            return try self.decodeSelectionURL(value, error: error)
+        }
+    }
+
+    static func decodeSelectionURL(_ value: CFTypeRef?, error: AXError) throws -> URL? {
+        // 読取失敗を属性なしにすると、子要素の URL だけで別の行を確定し得る。
+        guard let raw: CFTypeRef = try DialogHierarchyReader.attributeValue(value, error: error) else { return nil }
+        let url: URL? = if let text = raw as? String, text.hasPrefix("/") {
+            URL(fileURLWithPath: text)
+        } else if let text = raw as? String {
+            URL(string: text)
+        } else {
+            raw as? URL
+        }
+        guard let url, url.isFileURL, url.path.hasPrefix("/") else {
+            throw PeekabooError.accessibilityIncomplete("Open panel selection did not provide an absolute file URL.")
+        }
+        return url
+    }
+
     static func readAttributes(
         budget: DialogOperationDeadline,
+        split: Bool = FileDialogInput.boundary != nil,
         copyAttribute: (String) -> DialogHierarchyReader.AttributeRead) throws -> RawMetadata
     {
-        func value(_ name: String) throws -> CFTypeRef? {
+        func read(_ name: String) throws -> DialogHierarchyReader.AttributeRead {
             try budget.check()
             let result = copyAttribute(name)
             try budget.check()
-            return result.error == .success ? result.value : nil
+            return result
         }
         var names: [String] = []
         for name in ["AXValue", "AXTitle", "AXDescription"] {
-            if let raw = try value(name), CFGetTypeID(raw) == CFStringGetTypeID(), let text = raw as? String {
+            let result = try read(name)
+            if result.error == .success, let text = result.value as? String {
                 names.append(text)
             }
         }
+        func selection<Value>(_ name: String) throws -> Value? {
+            // 期限切れは常に伝播する。非分割の表示名照合では読めた属性だけを使えるが、
+            // 分割では読めない行を未選択とみなすと別の項目まで確定し得る。
+            let result = try read(name)
+            if split {
+                return try DialogHierarchyReader.attributeValue(result.value, error: result.error)
+            }
+            return try? DialogHierarchyReader.attributeValue(result.value, error: result.error)
+        }
         var selectedItems: [DialogAXReadIdentity] = []
         for name in ["AXSelectedChildren", "AXSelectedRows"] {
-            if let raw = try value(name), CFGetTypeID(raw) == CFArrayGetTypeID(),
-               let items = raw as? [AnyObject], items.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() })
-            {
-                selectedItems += items.map {
-                    DialogAXReadIdentity(element: unsafeDowncast($0, to: AXUIElement.self))
-                }
-            }
+            let items: [AXUIElement]? = try selection(name)
+            selectedItems += (items ?? []).map { DialogAXReadIdentity(element: $0) }
         }
-        let selected = try value("AXSelected")
-        return RawMetadata(
-            isSelected: selected.map { CFGetTypeID($0) == CFBooleanGetTypeID() && ($0 as? Bool) == true } ?? false,
-            names: names,
-            selectedItems: selectedItems)
+        let selected: Bool? = try selection("AXSelected")
+        return RawMetadata(isSelected: selected == true, names: names, selectedItems: selectedItems)
     }
 
     struct RawMetadata: Sendable {

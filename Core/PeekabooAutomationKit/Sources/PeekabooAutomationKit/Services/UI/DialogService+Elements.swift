@@ -266,6 +266,13 @@ extension DialogService {
         at point: CGPoint,
         operation: String) throws -> DesktopActionOutcome
     {
+        // 分割操作で確認した AX 要素と、座標を覆う窓のクリック受信先は一致するとは限らない。
+        guard FileDialogInput.boundary == nil else {
+            throw DesktopActionFailure.preDispatchRefusal(
+                reason: .operationUnsupported,
+                message: "Split file-dialog input cannot use a global pointer click to \(operation).",
+                hint: "Choose a control that supports direct accessibility input.")
+        }
         do {
             return try self.syntheticInputDriver.click(at: point, button: .left, count: 1)
         } catch {

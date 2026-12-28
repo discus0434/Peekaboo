@@ -72,6 +72,7 @@ public final class GestureService {
             profile: request.profile)
         let modifierKeys = Self.heldModifierKeys(for: request.modifiers)
         let modifierEvents = try self.makeModifierEvents(for: modifierKeys)
+        try MoltInputGuard.current?.validate(at: request.from)
         modifierEvents.down.forEach { $0.post(tap: .cghidEventTap) }
         defer {
             modifierEvents.up.forEach { $0.post(tap: .cghidEventTap) }
@@ -236,6 +237,7 @@ public final class GestureService {
         guard !points.isEmpty else { return }
         let delay = Self.stepDelay(durationMilliseconds: duration, steps: points.count)
         for (index, point) in points.enumerated() {
+            try MoltInputGuard.current?.validate(at: point)
             try InputDriver.move(to: point)
             if index < points.count - 1 {
                 try await Self.pauseBetweenSteps(for: delay)
@@ -269,6 +271,7 @@ public final class GestureService {
         }
 
         var lastPoint = start
+        try MoltInputGuard.current?.validate(at: start)
         downEvent.post(tap: .cghidEventTap)
         defer {
             upEvent.location = lastPoint
@@ -285,6 +288,7 @@ public final class GestureService {
             else {
                 throw UIAutomationError.failedToCreateEvent
             }
+            try MoltInputGuard.current?.validate(at: point)
             dragEvent.post(tap: .cghidEventTap)
             lastPoint = point
             if index < points.count - 1 {

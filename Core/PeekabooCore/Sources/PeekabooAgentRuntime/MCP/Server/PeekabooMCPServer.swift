@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import os.log
 import PeekabooAutomation
+import PeekabooAutomationKit
 import TachikomaMCP
 
 /// Transport types supported by the MCP server
@@ -54,6 +55,7 @@ public actor PeekabooMCPServer {
         }
     }
 
+    private let fileSession = MoltDialogSession()
     private let server: Server
     private let toolRegistry: MCPToolRegistry
     private let logger: os.Logger
@@ -195,6 +197,86 @@ public actor PeekabooMCPServer {
     private func executeToolCall(_ parameters: Value) async throws -> CallTool.Result {
         try Task.checkCancellation()
         let request = try ToolCallRequest(params: parameters)
+        // 列挙・モデル公開はしない。旧ホストで通常の dialog が誤って一括実行されない専用名。
+        if request.name == "molt_dialog_file_v1" {
+            return try await self.fileStep(request.arguments)
+        }
+        if request.name == "molt_guarded_input_v1" {
+            return try await self.guardedInput(request.arguments)
+        }
+        return try await self.executeRegisteredTool(request)
+    }
+
+    private static let inputNotStarted = CallTool.Result(
+        content: [.text(text: "MOLT_GUARD_NOT_STARTED", annotations: nil, _meta: nil)], isError: true)
+
+    private func guardedInput(_ fields: [String: Value]) async throws -> CallTool.Result {
+        // リモート実行では最終送出点に TaskLocal が届かない。
+        guard let input = MoltGuardedInput(fields), self.toolContext.executionPolicy != .backgroundOnly,
+              self.toolContext.windows is PeekabooAutomationKit.WindowManagementService,
+              self.toolContext.automation is PeekabooAutomationKit.UIAutomationService
+        else { return Self.inputNotStarted }
+        let request = try ToolCallRequest(params: .object([
+            "name": .string(input.operation.rawValue), "arguments": .object(input.args),
+        ]))
+        let session = await MoltInputGuard.Session(
+            front: input.front, target: input.target, scrollPoint: input.scrollPoint)
+        return try await Self.runGuardedInput(session: session) {
+            try await self.executeRegisteredTool(request)
+        }
+    }
+
+    static func runGuardedInput(
+        session: MoltInputGuard.Session,
+        execute: @Sendable () async throws -> CallTool.Result) async throws -> CallTool.Result
+    {
+        do {
+            try await session.validate()
+        } catch is MoltInputGuard.Rejected {
+            return self.inputNotStarted
+        }
+
+        // 登録ツールに渡した後は、途中まで入力済みの可能性がある。
+        let refusal = CallTool.Result(
+            content: [.text(text: "MOLT_GUARD_REJECTED", annotations: nil, _meta: nil)], isError: true)
+        do {
+            let result = try await MoltInputGuard.$current.withValue(session) { try await execute() }
+            return await session.rejected ? refusal : result
+        } catch {
+            if await session.rejected {
+                return refusal
+            }
+            throw error
+        }
+    }
+
+    private func fileStep(_ fields: [String: Value]) async throws -> CallTool.Result {
+        guard fields.count == 2, case let .string(op)? = fields["op"] else {
+            throw MCP.MCPError.invalidParams("Invalid file dialog step")
+        }
+        if op != "start" {
+            guard case let .string(ticket)? = fields["ticket"] else {
+                throw MCP.MCPError.invalidParams("Missing file dialog ticket")
+            }
+            return try await self.fileSession.advance(op: op, ticket: ticket)
+        }
+        // RemoteDialogService は TaskLocal を転送できない。背景専用の権限やツール制限も迂回しない。
+        guard self.toolContext.dialogs is PeekabooAutomationKit.DialogService,
+              self.toolContext.executionPolicy != .backgroundOnly,
+              case let .object(args)? = fields["args"], args["action"] == .string("file"),
+              args["foreground"] == .bool(true), args["name"] == nil,
+              args["app"] == nil, args["window_title"] == nil, args["window_index"] == nil,
+              case let .int(pid)? = args["pid"], pid > 0, Int32(exactly: pid) != nil,
+              case let .int(window)? = args["window_id"], window > 0, UInt32(exactly: window) != nil,
+              case let .string(path)? = args["path"], !path.isEmpty
+        else {
+            throw MCP.MCPError.invalidParams("An exact local foreground Open panel is required")
+        }
+        let request = try ToolCallRequest(params: .object(["name": .string("dialog"), "arguments": .object(args)]))
+        return try await self.fileSession.start { try await self.executeRegisteredTool(request) }
+    }
+
+    private func executeRegisteredTool(_ request: ToolCallRequest) async throws -> CallTool.Result {
         guard let tool = await self.toolRegistry.tool(named: request.name) else {
             throw MCP.MCPError.invalidParams("Tool '\(request.name)' not found")
         }
@@ -238,6 +320,7 @@ public actor PeekabooMCPServer {
         let shutdown = Task {
             // A cancelled connect can still complete; finish startup before disconnecting its SDK session.
             _ = try? await startup?.value
+            await self.fileSession.stop()
             await self.server.stop()
             // SDK shutdown does not own incoming tool tasks. Keep their context alive until they drain.
             for call in calls {

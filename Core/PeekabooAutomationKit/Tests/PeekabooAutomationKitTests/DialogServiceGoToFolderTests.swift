@@ -27,6 +27,191 @@ struct DialogServiceGoToFolderTests {
         #expect(DialogService.fileToSelect(path: item.path, filename: nil) == (package ? item.path : nil))
     }
 
+    @MainActor
+    private final class Trace {
+        var events: [String] = []
+    }
+
+    @Test
+    func `each keyboard dispatch is bracketed and sheet discovery runs while released`() async throws {
+        let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)
+        let service = DialogService(syntheticInputDriver: driver)
+        let trace = Trace()
+        let record: FileDialogInput.Boundary = { phase in
+            trace.events.append("\(phase.rawValue):\(driver.events.count)")
+        }
+        try await FileDialogInput.$boundary.withValue(record) {
+            _ = try await service.performGoToFolderKeyboardNavigation(
+                path: "/tmp/target",
+                beforeOpen: { trace.events.append("check panel") },
+                beforeInput: { trace.events.append("check field") },
+                reassertFocus: {
+                    trace.events.append("inspect")
+                    return nil
+                })
+        }
+        #expect(trace.events == [
+            "input:0", "check panel", "released:1", "inspect",
+            "input:1", "check field", "released:2",
+            "input:2", "check field", "released:3",
+            "input:3", "check field", "released:4",
+        ])
+    }
+
+    @Test(arguments: ["/tmp/target", "/tmp/other", "", nil] as [String?])
+    func `PathTextField checks the resumed value before Return`(observed: String?) async throws {
+        let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)
+        let service = DialogService(syntheticInputDriver: driver)
+        let trace = Trace()
+        let boundary: FileDialogInput.Boundary = { trace.events.append($0.rawValue) }
+        do {
+            _ = try await FileDialogInput.$boundary.withValue(boundary) {
+                try await service.commitPathTextField(
+                    path: "/tmp/target",
+                    requireFocus: { trace.events.append("focus") },
+                    read: {
+                        trace.events.append("read")
+                        return observed
+                    })
+            }
+            #expect(observed == "/tmp/target")
+        } catch let failure as DesktopActionFailure {
+            #expect(observed != "/tmp/target")
+            #expect(failure.outcome.dispatchState == .none)
+        }
+        var expected = ["released", "input", "focus", "read"]
+        if observed == "/tmp/target" {
+            expected.append("focus")
+        }
+        #expect(trace.events == expected)
+        #expect(driver.events == (observed == "/tmp/target" ? [.tapKey(.return, modifiers: [])] : []))
+    }
+
+    @Test
+    func `non-split PathTextField allows panels that expose the value only after Return`() async throws {
+        let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)
+        let service = DialogService(syntheticInputDriver: driver)
+        _ = try await service.commitPathTextField(path: "/tmp/target", requireFocus: {}, read: {
+            Issue.record("Non-split input must not depend on a pre-commit AXValue")
+            return nil
+        })
+        #expect(driver.events == [.tapKey(.return, modifiers: [])])
+    }
+
+    @Test
+    func `non-split targeted navigation keeps keyboard input without requesting AXValue`() async throws {
+        let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)
+        let service = DialogService(syntheticInputDriver: driver)
+        var checks = 0
+        _ = try await service.performGoToFolderKeyboardNavigation(
+            path: "/tmp/target",
+            beforeInput: { checks += 1 },
+            pathField: { throw Self.focusLost },
+            reassertFocus: { nil })
+        #expect(checks == 3)
+        #expect(driver.events == [
+            .hotkey(keys: ["cmd", "shift", "g"], holdDuration: 0.05),
+            .hotkey(keys: ["cmd", "a"], holdDuration: 0.05),
+            .type("/tmp/target", delayPerCharacter: 0.005),
+            .tapKey(.return, modifiers: []),
+        ])
+    }
+
+    @Test(arguments: ["/tmp/画像 1", "／tmp/画像 1", nil] as [String?])
+    func `only an exact retained path can commit even after the input pause`(observed: String?) async throws {
+        let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)
+        let service = DialogService(syntheticInputDriver: driver)
+        let path = "/tmp/画像 1"
+        let trace = Trace()
+        let field = DialogService.GoToFolderField(write: { value in
+            trace.events.append(value)
+            return .dispatchedUnverified(
+                delivery: .init(mechanism: .accessibilityValue, mode: .background),
+                evidence: .deliveryAccepted,
+                unitCount: .one)
+        }, read: {
+            trace.events.append("read")
+            return observed
+        })
+        let boundary: FileDialogInput.Boundary = { trace.events.append($0.rawValue) }
+        do {
+            try await FileDialogInput.$boundary.withValue(boundary) {
+                _ = try await service.performGoToFolderKeyboardNavigation(
+                    path: path,
+                    beforeInput: { trace.events.append("focus") },
+                    pathField: { field },
+                    reassertFocus: { nil })
+            }
+            #expect(observed == path)
+        } catch let failure as DesktopActionFailure {
+            #expect(observed != path)
+            #expect(failure.outcome.retrySafety == .unsafe)
+        }
+        let open = FailingDialogSyntheticInputDriver.Event.hotkey(keys: ["cmd", "shift", "g"], holdDuration: 0.05)
+        #expect(driver.events == (observed == path ? [open, .tapKey(.return, modifiers: [])] : [open]))
+        var expected = ["input", "released", "input", "focus", path, "released", "input", "focus", "read"]
+        if observed == path {
+            expected += ["focus", "released"]
+        }
+        #expect(trace.events == expected)
+    }
+
+    @Test(arguments: [false, true])
+    func `Losing focus during an exact path read prevents Return`(sheet: Bool) async throws {
+        let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)
+        let service = DialogService(syntheticInputDriver: driver)
+        let path = "/tmp/target"
+        let trace = Trace()
+        func read() -> String? {
+            trace.events.append("lost focus")
+            return path
+        }
+        @MainActor func requireFocus() throws {
+            guard trace.events.isEmpty else { throw Self.focusLost }
+        }
+        do {
+            let boundary: FileDialogInput.Boundary = { _ in }
+            try await FileDialogInput.$boundary.withValue(boundary) {
+                if sheet {
+                    let field = DialogService.GoToFolderField(write: { _ in .confirmedNoChange() }, read: { read() })
+                    _ = try await service.performGoToFolderKeyboardNavigation(
+                        path: path, beforeInput: requireFocus, pathField: { field }, reassertFocus: { nil })
+                } else {
+                    _ = try await service.commitPathTextField(
+                        path: path,
+                        requireFocus: { try requireFocus() },
+                        read: { read() })
+                }
+            }
+            Issue.record("Expected refusal after focus loss")
+        } catch let failure as DesktopActionFailure {
+            #expect(failure.outcome.retrySafety == (sheet ? .unsafe : .safe))
+        }
+        #expect(trace.events == ["lost focus"])
+        #expect(driver.events == (sheet ? [.hotkey(keys: ["cmd", "shift", "g"], holdDuration: 0.05)] : []))
+    }
+
+    @Test
+    func `refusal after the first release keeps previous input unsafe to retry`() async throws {
+        let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)
+        let service = DialogService(syntheticInputDriver: driver)
+        let refuseNext: FileDialogInput.Boundary = { phase in
+            if phase == .input, !driver.events.isEmpty {
+                throw Self.focusLost
+            }
+        }
+        do {
+            try await FileDialogInput.$boundary.withValue(refuseNext) {
+                _ = try await service.performGoToFolderKeyboardNavigation(path: "/tmp/target") { nil }
+            }
+            Issue.record("Expected refusal")
+        } catch let failure as DesktopActionFailure {
+            #expect(failure.outcome.retrySafety == .unsafe)
+            #expect(failure.outcome.dispatchState.unitCount?.rawValue == 1)
+        }
+        #expect(driver.events == [.hotkey(keys: ["cmd", "shift", "g"], holdDuration: 0.05)])
+    }
+
     @Test
     func `missing file focus prevents the opening shortcut`() async throws {
         let driver = FailingDialogSyntheticInputDriver(failingHotkeyCall: nil)
@@ -149,8 +334,9 @@ struct DialogServiceGoToFolderTests {
         let service = DialogService(syntheticInputDriver: driver)
         let dialog = Element(AXUIElementCreateApplication(getpid() + 10000))
 
-        let navigation = try await service.navigateToPath(
-            "/tmp/target",
+        let (navigation, _) = try await service.navigateFileDialog(
+            path: "/tmp/target",
+            filename: nil,
             in: dialog,
             ensureExpanded: false,
             appName: nil)

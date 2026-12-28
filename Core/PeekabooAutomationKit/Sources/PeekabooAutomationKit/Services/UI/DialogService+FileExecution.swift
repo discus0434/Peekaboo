@@ -10,6 +10,8 @@ extension DialogService {
         let window: Element
         let selectorEvidence: ResolvedDialogTargetEvidence
         var resolution: FileDialogElementResolution
+        var navigationSheet: FileNavigationSheet?
+        var disclosure: Disclosure?
 
         init(request: DialogFileExecutionRequest, resolution: FileDialogElementResolution) throws {
             guard let window = resolution.window, let evidence = resolution.resolvedTarget,
@@ -66,9 +68,9 @@ extension DialogService {
         allowExpansion: Bool = false) async throws -> FileDialogElementResolution
     {
         let retained = execution.resolution
-        let current = try await self.resolveFileDialogElementResolution(target: DialogTargetSelector(
+        let current = try await self.panelIO.resolve(self, DialogTargetSelector(
             processIdentifier: retained.target.identity.ownerProcessIdentifier,
-            windowID: retained.target.identity.windowID), revalidate: false)
+            windowID: retained.target.identity.windowID))
         guard let window = current.window, Self.sameElement(window, execution.window) else {
             throw self.targetUnavailable("The file dialog parent changed during execution.")
         }
@@ -89,7 +91,8 @@ extension DialogService {
         var sequence = DesktopActionSequenceAccumulator()
         do {
             try Task.checkCancellation()
-            if policy.autoFocus {
+            // Molt が前面化済みの窓だけを使う。再開時の失焦は取り戻さない。
+            if policy.autoFocus, FileDialogInput.boundary == nil {
                 try await self.focusService.focusFileDialogWindowWithOwnedLane(
                     target: resolution.target,
                     window: execution.window,
@@ -154,10 +157,16 @@ extension DialogService {
             return role == "AXButton" ? self.collectButtons(from: dialog) : self.collectTextFields(from: dialog)
         }
         let budget = try DialogOperationDeadline.resolve(operationName: "file dialog controls")
+        if FileDialogInput.boundary != nil, role == "AXTextField", dialog == execution.resolution.element {
+            return try await self.scanPanel(execution, access: self.panelIO.buttons, budget: budget).fields
+        }
         var controls: [Element] = []
         _ = try await self.visitFileDialogTree(from: dialog, execution: execution, budget: budget) { element, node in
             if node.evidence.role == role || (role == "AXTextField" && node.evidence.role == "AXTextArea") {
                 controls.append(element)
+            }
+            if FileDialogInput.boundary != nil, Self.isPanelContent(node.evidence.role) {
+                return .skipChildren
             }
             return .descend
         }
@@ -216,6 +225,16 @@ extension DialogService {
         _ execution: FileExecution,
         budget: DialogOperationDeadline) async throws -> FileNavigationSheetObservation
     {
+        if FileDialogInput.boundary != nil {
+            let scan = try await self.scanPanel(execution, access: self.panelIO.buttons, budget: budget)
+            guard let sheet = scan.sheet, !scan.sheetFields.isEmpty else {
+                return .pending("Go to Folder has not exposed its sheet and field.")
+            }
+            guard scan.sheetFields.count == 1, let field = scan.sheetFields.first, scan.fieldEnabled else {
+                return .refused("Go to Folder has no unique enabled field.")
+            }
+            return .ready(FileNavigationSheet(dialog: sheet, field: field))
+        }
         let panel = execution.resolution.element
         var visited: Set<Element> = []
         var stack = [panel]
@@ -251,7 +270,14 @@ extension DialogService {
 
     func requireFileNavigationSheet(_ sheet: FileNavigationSheet, execution: FileExecution) throws {
         // The temporary sheet cannot replace the planned file panel or borrow another modal descendant of P.
-        guard Self.rawElementPresence(sheet.dialog, in: execution.resolution.element) == .present else {
+        // 分割時の直前の境界検査は親から保持した欄まで照合済み。同期で全行を再走査しない。
+        if FileDialogInput.boundary != nil {
+            guard execution.navigationSheet?.dialog == sheet.dialog,
+                  execution.navigationSheet?.field == sheet.field
+            else {
+                throw self.targetUnavailable("Go to Folder input target changed.")
+            }
+        } else if Self.rawElementPresence(sheet.dialog, in: execution.resolution.element) != .present {
             throw self.targetUnavailable("Go to Folder is no longer attached to the retained file panel.")
         }
         try self.requireFileExecutionFocus(execution, dialog: sheet.dialog, field: sheet.field)
