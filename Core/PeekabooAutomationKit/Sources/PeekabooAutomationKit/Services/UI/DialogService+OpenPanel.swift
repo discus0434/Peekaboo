@@ -122,7 +122,8 @@ extension DialogService {
         } else if scan.sheet != nil {
             throw self.targetUnavailable("Unexpected sheet over the Open panel.")
         }
-        let (_, action) = try self.openButton(in: scan.buttons, requested: requested)
+        let (_, action) = try await self.openButton(
+            in: scan.buttons, requested: requested, execution: execution, access: access, budget: budget)
         let cancels = scan.buttons.filter { ["Cancel", "キャンセル"].contains($0.1.label) }
         let nativePair = action.identifier == "OKButton" && cancels.first?.1.identifier?.lowercased() == "cancelbutton"
         guard cancels.count == 1, scan.identified || nativePair || (scan.search && scan.sidebar && scan.pathBar) else {

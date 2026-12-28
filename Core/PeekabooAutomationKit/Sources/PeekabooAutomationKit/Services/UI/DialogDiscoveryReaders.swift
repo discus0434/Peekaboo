@@ -78,6 +78,13 @@ struct DialogDiscoveryReaders {
         try await DialogFileSelectionReader.read($0, owner: $1, budget: $2)
     }
 
+    var selectionEvidence: @MainActor (
+        Element,
+        ApplicationProcessIdentity,
+        DialogOperationDeadline) async throws -> (DialogFileSelectionMetadata, URL?) = {
+        try await DialogFileSelectionReader.evidence($0, owner: $1, budget: $2)
+    }
+
     var selectionURL: @MainActor (
         Element,
         ApplicationProcessIdentity,

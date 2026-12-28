@@ -40,29 +40,44 @@ enum DetachedAXActionRunner {
     /// race without a live accessibility element.
     static func run(
         gracePeriod: TimeInterval,
+        beforeDispatch: (@MainActor @Sendable () throws -> Void)? = nil,
         operation: @escaping @Sendable () -> AXError) async throws -> DesktopActionOutcome
     {
         let gate = OneShotOutcomeGate()
-        let result = await withCheckedContinuation { (continuation: CheckedContinuation<
-            Result<DesktopActionOutcome, AccessibilitySystemError>,
-            Never,
-        >) in
-            gate.install(continuation)
-            Thread.detachNewThread {
-                let result = operation()
-                if result == .success {
-                    gate.resume(with: .success(.dispatchedUnverified(
-                        delivery: self.delivery,
-                        evidence: .deliveryAccepted)))
-                } else {
-                    gate.resume(with: .failure(AccessibilitySystemError(result)))
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.install(continuation)
+                Thread.detachNewThread {
+                    if let beforeDispatch {
+                        do {
+                            try gate.checkCancellation()
+                            try DispatchQueue.main.sync {
+                                try MainActor.assumeIsolated { try beforeDispatch() }
+                            }
+                            try gate.checkCancellation()
+                        } catch {
+                            gate.resume(with: .failure(error))
+                            return
+                        }
+                    }
+                    // スレッド起動待ち・照合待ちは未送出。送出開始後は取消でも再試行可能に戻さない。
+                    DispatchQueue.global().asyncAfter(deadline: .now() + gracePeriod) {
+                        gate.resume(with: .success(.dispatchedUnverified(
+                            delivery: self.delivery,
+                            evidence: .operationStillRunning)))
+                    }
+                    let result = operation()
+                    if result == .success {
+                        gate.resume(with: .success(.dispatchedUnverified(
+                            delivery: self.delivery,
+                            evidence: .deliveryAccepted)))
+                    } else {
+                        gate.resume(with: .failure(AccessibilitySystemError(result)))
+                    }
                 }
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + gracePeriod) {
-                gate.resume(with: .success(.dispatchedUnverified(
-                    delivery: self.delivery,
-                    evidence: .operationStillRunning)))
-            }
+        } onCancel: {
+            gate.cancel()
         }
         return try result.get()
     }
@@ -77,13 +92,25 @@ private struct UncheckedAXElementBox: @unchecked Sendable {
 /// Resumes a continuation exactly once, whichever of the racing callbacks fires first.
 private final class OneShotOutcomeGate: @unchecked Sendable {
     private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        self.lock.withLock { self.cancelled = true }
+    }
+
+    func checkCancellation() throws {
+        if self.lock.withLock({ self.cancelled }) {
+            throw CancellationError()
+        }
+    }
+
     private var continuation: CheckedContinuation<
-        Result<DesktopActionOutcome, AccessibilitySystemError>,
+        Result<DesktopActionOutcome, any Error>,
         Never,
     >?
 
     func install(_ continuation: CheckedContinuation<
-        Result<DesktopActionOutcome, AccessibilitySystemError>,
+        Result<DesktopActionOutcome, any Error>,
         Never,
     >) {
         self.lock.lock()
@@ -91,7 +118,7 @@ private final class OneShotOutcomeGate: @unchecked Sendable {
         self.continuation = continuation
     }
 
-    func resume(with outcome: Result<DesktopActionOutcome, AccessibilitySystemError>) {
+    func resume(with outcome: Result<DesktopActionOutcome, any Error>) {
         self.lock.lock()
         let continuation = self.continuation
         self.continuation = nil

@@ -1,4 +1,6 @@
 import AppKit
+import ApplicationServices
+import AXorcist
 
 /// 許可の再照会から戻った後も、レーン待ちや要素解決で前面が変わり得る。
 /// 同じ呼び出しの送出点だけに照合を伝播し、一度拒否したら別ルートも通さない。
@@ -74,14 +76,27 @@ public enum MoltInputGuard {
         }
 
         func validate(receiver: any AutomationElementRepresenting) throws {
-            // 前面が変わらなくても、スナップショットから解決した AX 要素は別窓に属し得る。
-            guard !self.rejected, let identity = receiver.focusedElementIdentity,
-                  identity.processIdentifier == self.target.pid, identity.windowID == Int(self.target.id)
-            else {
+            try self.validate()
+            // 前面が同じでも AX 要素は別窓に属し得る。送出直前は所有者と所属窓だけを読む。
+            guard self.owns(receiver) else {
                 self.rejected = true
                 throw Rejected()
             }
-            try self.validate()
+        }
+
+        private func owns(_ receiver: any AutomationElementRepresenting) -> Bool {
+            guard let native = receiver.underlyingAXElement else {
+                // メモリ上の要素にはネイティブ参照がない。
+                guard let identity = receiver.focusedElementIdentity else { return false }
+                return identity.processIdentifier == self.target.pid && identity.windowID == Int(self.target.id)
+            }
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(native, &pid) == .success, pid == self.target.pid else { return false }
+            // AXWindowIDResolver のリンク先と同じ通信上限を元の要素にも適用する。
+            let id = try? Element(native).withMessagingTimeout(0.05) { bounded in
+                AXWindowIDResolver.owningWindowID(of: bounded.underlyingElement)
+            }
+            return id == self.target.id
         }
 
         public func validate(at point: CGPoint? = nil, focusing id: CGWindowID? = nil) throws {

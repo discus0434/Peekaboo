@@ -26,6 +26,9 @@ struct DialogFileDialogSelectionTests {
         var pressed: [Element] = []
         let access = DialogService.ButtonAccess(
             read: { element, name in
+                if element == panel, name == "AXDefaultButton" {
+                    return (open.underlyingElement, .success)
+                }
                 if element == cancel {
                     return name == "AXLabel" ? ("Cancel" as CFString, .success) : (nil, .attributeUnsupported)
                 }
@@ -103,6 +106,7 @@ struct DialogFileDialogSelectionTests {
             read: { _, name in
                 // 差し替え前後で表示名も識別子も同じ。元の要素も読み取り可能なままにする。
                 switch name {
+                case "AXDefaultButton": (open.underlyingElement, .success)
                 case "AXTitle": ("Open" as CFString, .success)
                 case "AXIdentifier": ("OKButton" as CFString, .success)
                 default: (nil, .noValue)
@@ -298,6 +302,37 @@ struct DialogFileDialogSelectionTests {
             try fm.createSymbolicLink(at: link, withDestinationURL: root)
             #expect(try await service.fileDialogHasSelectedFile(
                 expected, in: panel, execution: fixture.execution, budget: Self.budget()))
+        }
+    }
+
+    @Test(arguments: ["folder", "row", "container"], [false, true])
+    func `Split open detects URL drift during the final selection scan`(kind: String, change: Bool) async throws {
+        let folder = kind == "folder"
+        let row = Self.element(role: "AXRow", selected: kind == "row")
+        let outline = Self.element(role: "AXOutline")
+        let tail = Self.element(role: "AXButton")
+        let panel = Self.panel(children: [kind == "row" ? row : outline, tail])
+        let fixture = try SelectionFixture(panel: panel)
+        if kind == "container" {
+            fixture.selectedItems[outline] = [row]
+        }
+        let path = folder ? "/files" : "/files/alpha.txt"
+        var current = path
+        var scans = 0
+        fixture.selectionURL = { URL(fileURLWithPath: current) }
+        fixture.onNode = { element in
+            guard element == tail else { return }
+            scans += 1
+            if scans == 3, change {
+                current = folder ? "/other" : "/other/alpha.txt"
+            }
+        }
+        let split: FileDialogInput.Boundary = { _ in }
+        try await FileDialogInput.$boundary.withValue(split) {
+            let matches = try await fixture.service().fileDialogHasSelectedFile(
+                path, in: panel, execution: fixture.execution, budget: Self.budget())
+            #expect(scans == 3)
+            #expect(matches == !change)
         }
     }
 
@@ -696,6 +731,7 @@ final class SelectionFixture {
     var selectedItems: [Element: [Element]] = [:]
     var deadlines: [ContinuousClock.Instant] = []
     var selectionURL: (@MainActor () -> URL?)?
+    var onNode: (@MainActor (Element) -> Void)?
     var onURLRead: (@MainActor () -> Void)?
     var selectionRead: ((Element, Int, String) -> DialogHierarchyReader.AttributeRead)?
     var selectAfterReads = 0
@@ -738,6 +774,7 @@ final class SelectionFixture {
     func service() -> DialogService {
         var readers = DialogDiscoveryReaders()
         readers.hierarchyNode = { element, owner, budget in
+            self.onNode?(element)
             #expect(owner == self.execution.target.identity.processIdentity)
             self.deadlines.append(budget.deadline)
             return DialogHierarchyNode(
@@ -771,6 +808,12 @@ final class SelectionFixture {
                 isSelected: metadata.isSelected,
                 names: metadata.names,
                 selectedItems: self.reads >= self.selectAfterReads ? self.selectedItems[element] ?? [] : [])
+        }
+        let readSelection = readers.fileSelection
+        let readURL = readers.selectionURL
+        readers.selectionEvidence = { element, owner, budget in
+            let url = try await readURL(element, owner, budget)
+            return try await (readSelection(element, owner, budget), url)
         }
         return DialogService(syntheticInputDriver: self.driver, discoveryReaders: readers)
     }

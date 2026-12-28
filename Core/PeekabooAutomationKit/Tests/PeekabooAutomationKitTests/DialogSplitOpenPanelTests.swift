@@ -49,6 +49,9 @@ struct DialogSplitOpenPanelTests {
         }
         let access = DialogService.ButtonAccess(
             read: { element, name in
+                if element == panel, name == "AXDefaultButton" {
+                    return (open.underlyingElement, .success)
+                }
                 if element == extra {
                     return Self.extraAttribute(scenario, name: name)
                 }
@@ -230,7 +233,7 @@ extension DialogSplitOpenPanelTests {
             if scenario == "lateSaveField", inputs >= 4, element == field, name == "AXIdentifier" {
                 return ("saveAsNameTextField" as CFString, .success)
             }
-            return Self.readAttribute(element, name)
+            return Self.readAttribute(element, name, panel: panel, button: controls[1])
         }
         var pathReads = 0
         let readsPath = ["pathReadTimeout", "pathReadFailure", "pathReadInvalidType"].contains(scenario)
@@ -300,6 +303,18 @@ extension DialogSplitOpenPanelTests {
         }
     }
 
+    private static func readAttribute(
+        _ element: Element,
+        _ name: String,
+        panel: Element,
+        button: Element) -> DialogHierarchyReader.AttributeRead
+    {
+        if element == panel, name == "AXDefaultButton" {
+            return (button.underlyingElement, .success)
+        }
+        return self.readAttribute(element, name)
+    }
+
     private static func readAttribute(_ element: Element, _ name: String) -> DialogHierarchyReader.AttributeRead {
         if name == "AXEnabled" {
             return (kCFBooleanTrue, .success)
@@ -318,13 +333,14 @@ extension DialogSplitOpenPanelTests {
         let list = Fixture.element(role: "AXList")
         let column = Fixture.element(role: "AXScrollArea", children: [list])
         let browser = Fixture.element(role: "AXBrowser", children: [column])
+        let choose = Fixture.element(role: "AXButton", name: "Choose")
         var panel = Self.panel(
             "open",
             children: [
                 search,
                 table,
                 browser,
-                Fixture.element(role: "AXButton", name: "Choose"),
+                choose,
                 Fixture.element(role: "AXButton", name: "Cancel"),
             ])
         panel.attributes?["AXTitle"] = .string(title)
@@ -348,7 +364,9 @@ extension DialogSplitOpenPanelTests {
         }
         let driver = SelectionInputDriver()
         let service = DialogService(syntheticInputDriver: driver, discoveryReaders: readers)
-        let access = DialogService.ButtonAccess(read: { Self.readAttribute($0, $1) })
+        let access = DialogService.ButtonAccess(read: { element, name in
+            Self.readAttribute(element, name, panel: panel, button: choose)
+        })
         let boundary: FileDialogInput.Boundary = { _ in }
         _ = try await FileDialogInput.$boundary.withValue(boundary) {
             try await service.withOpenPanelInput(execution: fixture.execution, requested: "Choose", access: access) {
@@ -382,6 +400,9 @@ extension DialogSplitOpenPanelTests {
             if resumed.wait(timeout: .now()) == .success {
                 Task { @MainActor in heartbeat.observed = true }
                 _ = release.wait(timeout: .now() + 3)
+            }
+            if name == "AXDefaultButton" {
+                return (identity.element, .success)
             }
             if name == "AXTitle" {
                 return ((element == identity ? "Open" : "Cancel") as CFString, .success)
@@ -513,5 +534,70 @@ extension DialogSplitOpenPanelTests {
         #expect(driver.keyTaps == (commits ? 1 : 0))
         #expect(driver.typed.isEmpty)
         #expect(driver.hotkeys.isEmpty)
+    }
+}
+
+extension DialogSplitOpenPanelTests {
+    @Test(arguments: ["stable", "import", "missing", "invalid", "error", "resume", "late", "lateError"])
+    func `Split Choose must be the actual panel default through dispatch`(scenario: String) async throws {
+        let choose = Fixture.element(role: "AXButton", name: "Choose")
+        let other = Fixture.element(role: "AXButton", name: "Import")
+        var row = Fixture.element(role: "AXRow", selected: true)
+        row.attributes?["AXURL"] = .string("file:///files/alpha.txt")
+        let panel = Self.panel("open", children: [
+            choose, other, Fixture.element(role: "AXButton", name: "Cancel"), row,
+        ])
+        let fixture = try SelectionFixture(panel: panel)
+        let service = fixture.service()
+        var resumed = false
+        var verified = false
+        fixture.onURLRead = { verified = true }
+        var pressed: [Element] = []
+        let access = DialogService.ButtonAccess(
+            read: { element, name in
+                guard element == panel, name == "AXDefaultButton" else { return Self.readAttribute(element, name) }
+                switch scenario {
+                case "missing": return (nil, .noValue)
+                case "invalid": return ("Choose" as CFString, .success)
+                case "error": return (nil, .cannotComplete)
+                case "lateError" where verified: return (nil, .cannotComplete)
+                case "import": return (other.underlyingElement, .success)
+                case "resume" where resumed: return (other.underlyingElement, .success)
+                case "late" where verified: return (other.underlyingElement, .success)
+                default: return (choose.underlyingElement, .success)
+                }
+            },
+            refresh: { _, _ in },
+            focus: { _, _ in },
+            press: { _, button, _ in
+                pressed.append(button)
+                return .confirmedNoChange()
+            })
+        let boundary: FileDialogInput.Boundary = {
+            if $0 == .input {
+                resumed = true
+            }
+        }
+        do {
+            _ = try await FileDialogInput.$boundary.withValue(boundary) {
+                try await service.withOpenPanelInput(
+                    execution: fixture.execution,
+                    requested: "default",
+                    access: access)
+                {
+                    try await service.clickButton(
+                        in: panel,
+                        buttonText: "default",
+                        allowFallbackToDefaultAction: true,
+                        execution: fixture.execution,
+                        selectedFile: "/files/alpha.txt",
+                        access: access)
+                }
+            }
+            #expect(scenario == "stable")
+        } catch is DesktopActionFailure where scenario != "stable" {}
+        #expect(resumed == (["stable", "resume", "late", "lateError"].contains(scenario)))
+        #expect(verified == (["stable", "late", "lateError"].contains(scenario)))
+        #expect(pressed == (scenario == "stable" ? [choose] : []))
     }
 }

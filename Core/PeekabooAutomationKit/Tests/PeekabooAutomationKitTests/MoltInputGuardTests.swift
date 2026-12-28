@@ -1,4 +1,6 @@
+import ApplicationServices
 import CoreGraphics
+import os
 import Testing
 @testable import PeekabooAutomationKit
 
@@ -75,6 +77,55 @@ struct MoltInputGuardTests {
         #expect(element.attemptedActions == (scenario == "same" ? ["AXPress"] : []))
         #expect(element.setFocusedValues.isEmpty)
         #expect(session.rejected == (scenario != "same"))
+    }
+
+    @Test(arguments: ["same", "window", "front", "cancel"])
+    func `detached menu rechecks authorization before entering AX`(scenario: String) async throws {
+        let target = MoltInputGuard.Window(pid: 7, id: 5, generation: 99, bounds: nil)
+        let element = ActionInputMockAutomationElement(role: "AXButton")
+        func identity(_ id: Int) -> FocusedElementIdentity {
+            .init(processIdentifier: 7, windowID: id, role: "AXButton", frame: .zero)
+        }
+        element.focusedElementIdentity = identity(5)
+        let posts = OSAllocatedUnfairLock(initialState: 0)
+        var checks = 0
+        var task: Task<Void, any Error>?
+        let session = MoltInputGuard.Session(front: target, target: target, scrollPoint: nil) { _, _, _ in
+            checks += 1
+            if checks == 2 {
+                if scenario == "window" {
+                    element.focusedElementIdentity = identity(6)
+                }
+                if scenario == "cancel" {
+                    task?.cancel()
+                }
+                if scenario == "front" {
+                    return false
+                }
+            }
+            return true
+        }
+        // 差し替えるのはブロックする AX 呼び出し。同期モックの performAction は通さない。
+        let pending = Task { @MainActor in
+            _ = try await MoltInputGuard.$current.withValue(session) {
+                try await ActionInputDriver.dispatchShowMenu(on: element) {
+                    posts.withLock { $0 += 1 }
+                    return .success
+                }
+            }
+        }
+        task = pending
+        do {
+            try await pending.value
+            #expect(scenario == "same")
+        } catch is CancellationError {
+            #expect(scenario == "cancel")
+        } catch is MoltInputGuard.Rejected {
+            #expect(scenario == "window" || scenario == "front")
+        }
+        #expect(checks == 2)
+        #expect(posts.withLock { $0 } == (scenario == "same" ? 1 : 0))
+        #expect(session.rejected == (scenario == "window" || scenario == "front"))
     }
 
     @Test

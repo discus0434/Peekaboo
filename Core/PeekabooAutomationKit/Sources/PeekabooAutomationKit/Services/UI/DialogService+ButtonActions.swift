@@ -69,6 +69,32 @@ extension DialogService {
             }
         }
 
+        /// Import などが既定でも、補助の Choose だけが許可名に一致することがある。
+        nonisolated static func matchesDefault(
+            _ result: DialogHierarchyReader.AttributeRead, button: DialogAXReadIdentity) -> Bool
+        {
+            guard result.error == .success, let value = result.value,
+                  CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
+            return CFEqual(value, button.element)
+        }
+
+        @MainActor
+        func isDefaultButton(_ button: Element, execution: FileExecution, budget: DialogOperationDeadline) async throws
+            -> Bool
+        {
+            let panel = execution.resolution.element
+            let candidate = DialogAXReadIdentity(element: button.underlyingElement)
+            try budget.check()
+            if let read {
+                return Self.matchesDefault(read(panel, "AXDefaultButton"), button: candidate)
+            }
+            let root = DialogAXReadIdentity(element: panel.underlyingElement)
+            let copy = self.copy
+            return try await DialogAXReadRunner.run(owner: execution.target.identity.processIdentity, budget: budget) {
+                Self.matchesDefault(copy(root, "AXDefaultButton"), button: candidate)
+            }
+        }
+
         var refresh: @MainActor (DialogService, FileExecution) async throws -> Void = { service, execution in
             _ = try await service.refreshFileExecution(execution)
         }
@@ -94,7 +120,13 @@ extension DialogService {
         }
     }
 
-    func openButton(in buttons: [(Element, PanelAttributes)], requested: String) throws -> (Element, OpenButton) {
+    func openButton(
+        in buttons: [(Element, PanelAttributes)],
+        requested: String,
+        execution: FileExecution,
+        access: ButtonAccess,
+        budget: DialogOperationDeadline) async throws -> (Element, OpenButton)
+    {
         var match: (Element, OpenButton)?
         for (button, attributes) in buttons {
             guard let action = OpenButton(attributes) else { continue }
@@ -104,6 +136,9 @@ extension DialogService {
             match = (button, action)
         }
         guard let match else { throw DialogError.buttonNotFound(requested) }
+        guard try await access.isDefaultButton(match.0, execution: execution, budget: budget) else {
+            throw self.targetUnavailable("Cannot verify the Open panel default button.")
+        }
         return match
     }
 
@@ -119,7 +154,8 @@ extension DialogService {
             let attributes = try await access.attributes(button, role: "AXButton", execution: execution, budget: budget)
             candidates.append((button, attributes))
         }
-        return try self.openButton(in: candidates, requested: requested)
+        return try await self.openButton(
+            in: candidates, requested: requested, execution: execution, access: access, budget: budget)
     }
 
     func clickButton(
@@ -188,6 +224,12 @@ extension DialogService {
             guard OpenButton(attributes) == expected.action else {
                 throw self.targetUnavailable("Open panel button changed during selection verification.")
             }
+            // 選択 URL を読み直す間に既定だけ変わることもある。押下前は同期・残時間内で照合する。
+            let current = try access.dispatchAttribute(dialog, "AXDefaultButton", budget: expected.budget)
+            guard ButtonAccess.matchesDefault(current, button: .init(element: targetButton.underlyingElement)) else {
+                throw self.targetUnavailable("Open panel default button changed before dispatch.")
+            }
+            try access.focus(self, execution)
             try expected.budget.check()
         } else if execution != nil, targetButton.isEnabled() != true {
             throw self.targetUnavailable("The selected file-dialog button is no longer enabled.")

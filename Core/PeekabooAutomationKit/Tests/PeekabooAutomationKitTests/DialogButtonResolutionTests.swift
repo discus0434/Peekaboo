@@ -85,12 +85,21 @@ extension DialogButtonResolutionTests {
         let fixture = try SelectionFixture(panel: panel)
         var queries: [String] = []
         var presses = 0
+        let identity = DialogAXReadIdentity(element: button.underlyingElement)
         let access = DialogService.ButtonAccess(
-            copy: { _, name in name == "AXValue" ? ("Open" as CFString, .success) : (nil, .noValue) },
+            copy: { _, name in
+                if name == "AXDefaultButton" {
+                    return (identity.element, .success)
+                }
+                return name == "AXValue" ? ("Open" as CFString, .success) : (nil, .noValue)
+            },
             dispatchRead: { target, name, timeout in
-                #expect(target == button)
+                #expect(target == (name == "AXDefaultButton" ? panel : button))
                 #expect(timeout == 0.05)
                 queries.append(name)
+                if name == "AXDefaultButton" {
+                    return (button.underlyingElement, .success)
+                }
                 if name == "AXEnabled" {
                     return (NSNumber(value: scenario != "disabled"), .success)
                 }
@@ -126,8 +135,8 @@ extension DialogButtonResolutionTests {
         } catch is AXMessagingTimeoutError where scenario == "setup" || scenario == "reset" {
         } catch is PeekabooError where scenario == "read" {
         } catch is DesktopActionFailure where scenario == "disabled" {}
-        let names = ["AXEnabled", "AXIdentifier", "AXTitle", "AXLabel", "AXValue"]
-        let count = ["disabled": 1, "setup": 3, "read": 4][scenario] ?? names.count
+        let names = ["AXEnabled", "AXIdentifier", "AXTitle", "AXLabel", "AXValue", "AXDefaultButton"]
+        let count = ["disabled": 1, "setup": 3, "read": 4, "reset": 5][scenario] ?? names.count
         #expect(queries == Array(names.prefix(count)))
         #expect(presses == (scenario == "stable" ? 1 : 0))
     }
