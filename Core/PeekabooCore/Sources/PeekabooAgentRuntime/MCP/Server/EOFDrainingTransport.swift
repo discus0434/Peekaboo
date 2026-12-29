@@ -74,11 +74,12 @@ actor EOFDrainingTransport: Transport {
     func runIndependentInput(
         _ operation: @escaping @Sendable () async throws -> CallTool.Result) async throws -> CallTool.Result
     {
-        let interrupted = CallTool.Result(content: [
-            .text(text: "Independent input disconnected; do not retry", annotations: nil, _meta: nil),
-        ], isError: true)
         try Task.checkCancellation()
-        guard !self.reachedInputEOF, !self.streamFinished else { return interrupted }
+        guard !self.reachedInputEOF, !self.streamFinished else {
+            return PeekabooMCPServer.callToolResult(from: MCPToolResponseMetadataProjector.preDispatchRefusalResponse(
+                message: "Independent input disconnected before start; no input was dispatched.",
+                reason: .requestCancelled))
+        }
         let id = UUID()
         let input = Task {
             try Task.checkCancellation()
@@ -95,7 +96,12 @@ actor EOFDrainingTransport: Transport {
         // SDK は CancellationError に応答しない。EOF では解放を待ってエラーを返し、
         // 応答 ID を drain から外す。明示的な要求取消は上の check で従来どおり伝播する。
         if input.isCancelled {
-            return interrupted
+            // 解放済みの件数・再観測指示を一般的な取消エラーで上書きしない。
+            if case let .success(response) = result, response.isError == true { return response }
+            return CallTool.Result(content: [
+                .text(text: "Independent input disconnected; delivery unknown. " +
+                    "Observe the exact target before any further action; do not retry.", annotations: nil, _meta: nil),
+            ], isError: true)
         }
         return try result.get()
     }

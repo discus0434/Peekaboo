@@ -8,6 +8,36 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct ExactWindowDragPhasesTests {
+    @Test(arguments: [0, 1])
+    func `caller cancellation during final route check stops primer or down`(prefix: Int) async throws {
+        let recorder = TimelineRecorder()
+        let fixture = try DragPhaseFixture(recorder: recorder)
+        // 照合を実行する保持タスクではなく、EOF が取り消す呼び出し元を止める。
+        let task = Task { @MainActor in
+            let input = IndependentDragInput(isBackground: { _ in
+                if recorder.types.count == prefix { recorder.cancelCaller?() }
+                return true
+            }, posted: { recorder.samples.append($0) })
+            try await IndependentDragInput.$current.withValue(input) {
+                _ = try await fixture.lifecycle.drag(request: fixture.request(phases: .none), boundTo: nil)
+            }
+        }
+        recorder.cancelCaller = { task.cancel() }
+        defer { recorder.cancelCaller = nil }
+        do {
+            try await task.value
+            Issue.record("Expected cancellation")
+        } catch let failure as DesktopActionFailure {
+            #expect(failure.outcome.dispatchState.mutationDispatched == (prefix > 0))
+            if prefix > 0 {
+                #expect(failure.outcome.state == .indeterminate)
+                #expect(failure.outcome.dispatchState.unitCount == .one)
+            }
+        }
+        #expect(recorder.types == (prefix == 0 ? [] : [.mouseMoved]))
+        #expect(fixture.lifecycle.registeredOwnerCountForTesting == 0)
+    }
+
     @Test
     func `cancellation preparing the next move releases once at the last posted point`() async throws {
         let recorder = TimelineRecorder()
@@ -359,6 +389,7 @@ private final class TimelineRecorder {
         let milliseconds: Int
     }
 
+    var cancelCaller: (() -> Void)?
     var sleepInterrupted = false
     var preparing: CGEventType?
     var samples: [IndependentDragInput.Sample] = []

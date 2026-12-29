@@ -7,6 +7,17 @@ import Testing
 
 struct DetachedAXObservationWorkerTests {
     @Test
+    func `drag probes request only routing fields including selection and label fallbacks`() {
+        let names = DetachedAXObservationWorker.dragRouteAttributeNames
+        let required: Set<String> = [
+            "AXPosition", "AXSize", "AXRole", "AXTitle", "AXLabel", "AXValue", "AXDescription",
+            "AXIdentifier", "AXSelected", "AXFocused",
+        ]
+        #expect(Set(names) == required)
+        #expect(names.count == required.count)
+    }
+
+    @Test
     func `disabled native read diagnostics never construct attribute payloads`() {
         var payloadCount = 0
         func payload() -> (names: [String], values: [Any]?) {

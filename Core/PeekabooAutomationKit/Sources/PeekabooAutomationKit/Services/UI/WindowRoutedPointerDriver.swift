@@ -346,7 +346,7 @@ struct WindowRoutedPointerDriver {
             receipt: dispatch.receipt,
             clickGroup: dispatch.clickGroup,
             transport: dispatch.transport,
-            phase: .primer,
+            phase: .primer, checkAdmission: checkAdmission,
             postedEventCount: &postedEventCount)
         await self.sleep(.milliseconds(12))
         do {
@@ -356,7 +356,7 @@ struct WindowRoutedPointerDriver {
                 receipt: dispatch.receipt,
                 clickGroup: dispatch.clickGroup,
                 transport: dispatch.transport,
-                phase: .down,
+                phase: .down, checkAdmission: checkAdmission,
                 postedEventCount: &postedEventCount)
         } catch {
             throw InputDeliveryIndeterminateError(
@@ -591,11 +591,13 @@ struct WindowRoutedPointerDriver {
     {
         // 可視性は本人が対象に戻っても変わらない。両 transport の直前で毎回判定する。
         if let input = IndependentDragInput.current,
-           !self.scrollRouteIsCurrent(receipt) || !input.isBackground(receipt.identity.ownerProcessIdentifier)
+           !self.scrollRouteIsCurrent(receipt) || !input.isBackground(receipt.identity.ownerProcessIdentifier) ||
+           Task.isCancelled
         {
             if postedEventCount == 0 {
                 throw DesktopActionFailure.preDispatchRefusal(
-                    reason: .targetUnavailable, message: "Independent wheel target is no longer in background.")
+                    reason: Task.isCancelled ? .requestCancelled : .targetUnavailable,
+                    message: "Independent wheel revoked before dispatch.")
             }
             throw Self.scrollDispatchFailure(eventCount: postedEventCount, cause: "Independent wheel revoked")
         }
@@ -645,6 +647,7 @@ struct WindowRoutedPointerDriver {
         clickGroup: Int64,
         transport: WindowRoutedPointerTransport,
         phase: IndependentDragInput.Sample.Phase? = nil,
+        checkAdmission: @MainActor () throws -> Void = {},
         postedEventCount: inout Int) throws -> Bool
     {
         try self.requireCurrentRoute(receipt, afterPosting: postedEventCount)
@@ -654,6 +657,7 @@ struct WindowRoutedPointerDriver {
             clickGroup: clickGroup,
             transport: transport,
             phase: phase,
+            checkAdmission: checkAdmission,
             postedEventCount: &postedEventCount)
     }
 
@@ -664,6 +668,7 @@ struct WindowRoutedPointerDriver {
         clickGroup: Int64,
         transport: WindowRoutedPointerTransport,
         phase: IndependentDragInput.Sample.Phase? = nil,
+        checkAdmission: @MainActor () throws -> Void = {},
         postedEventCount: inout Int) throws -> Bool
     {
         guard let event = self.makeEvent(specification, receipt.screenPoint) else {
@@ -708,9 +713,11 @@ struct WindowRoutedPointerDriver {
                 }
                 throw PeekabooError.snapshotStale("Independent pointer process generation changed")
             }
-            // move 開始後の AX 照合中にも stdin が閉じる。終端 up は既存の保持側だけが送る。
-            if phase == .move {
-                try Task.checkCancellation()
+            // 保持開始は別タスク。AX 照合中の EOF は呼び出し元の beginCancelled に届く。
+            // 終端 up だけは取消後も同じ世代へ送る。
+            if phase != .up {
+                try checkAdmission()
+                try Self.checkCancellation(afterPosting: postedEventCount)
             }
             if revoked, phase == .primer {
                 throw DesktopActionFailure.preDispatchRefusal(

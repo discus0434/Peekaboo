@@ -1,10 +1,72 @@
+import CoreGraphics
 import Foundation
 import Logging
 import MCP
+import PeekabooFoundation
+import TachikomaMCP
 import Testing
 @testable import PeekabooAgentRuntime
+@testable import PeekabooAutomationKit
 
 struct EOFDrainingTransportTests {
+    @Test(.timeLimit(.minutes(1)))
+    func `pipe EOF during a real hold releases once before the error response drains`() async throws {
+        let pipe = Pipe()
+        let upstream = TestMCPTransport()
+        let transport = EOFDrainingTransport(wrapping: upstream)
+        try await transport.connect()
+        let readHandle = pipe.fileHandleForReading
+        let reader = Task {
+            do {
+                for try await line in readHandle.bytes.lines {
+                    await upstream.deliver(Data(line.utf8))
+                }
+                await upstream.finishInput()
+            } catch {
+                await upstream.finishInput()
+                throw error
+            }
+        }
+        let request = Data(#"{"jsonrpc":"2.0","method":"tools/call","id":9}"#.utf8)
+        try pipe.fileHandleForWriting.write(contentsOf: request + Data([10]))
+        var messages = await transport.receive().makeAsyncIterator()
+        let forwarded = try await messages.next()
+        #expect(forwarded == request)
+        let holding = CompletionProbe()
+        let pointer = await HeldDragProbe()
+        let input = Task {
+            try await transport.runIndependentInput {
+                let response = try await PeekabooMCPServer.withDragProgress(logger: .init(), send: { _, _ in }) { sink in
+                    try await pointer.drag(holding: holding, sink: sink)
+                }
+                return PeekabooMCPServer.callToolResult(from: response, toolName: "drag")
+            }
+        }
+        let started = await waitUntilCompleted(holding)
+        try pipe.fileHandleForWriting.close()
+        try await reader.value
+        try #require(started)
+        let result = try await input.value
+        let events = await pointer.events
+        #expect(events == [.mouseMoved, .leftMouseDown, .leftMouseUp])
+        #expect(result.isError == true)
+        let encoded = try JSONEncoder().encode(result)
+        let fields = try JSONDecoder().decode([String: Value].self, from: encoded)
+        guard case let .object(meta)? = fields["_meta"] else {
+            Issue.record("Missing drag outcome")
+            return
+        }
+        #expect(meta["dispatched_unit_count"] == .int(3))
+        #expect(meta["mutation_dispatched"] == .bool(true))
+        #expect(meta["requires_fresh_observation"] == .bool(true))
+        #expect(String(decoding: encoded, as: UTF8.self).contains("Observe the exact target"))
+        let response = Data(#"{"jsonrpc":"2.0","id":9,"result":"#.utf8) + encoded + Data([125])
+        try await transport.send(response)
+        let end = try await messages.next()
+        #expect(end == nil)
+        #expect(await upstream.sentMessages == [response])
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func `EOF interrupts independent input before response drain and refuses late dispatch`() async throws {
         let upstream = TestMCPTransport()
@@ -25,12 +87,17 @@ struct EOFDrainingTransportTests {
         }
         try #require(await waitUntilCompleted(started))
         await upstream.finishInput()
-        #expect(try await input.value.isError == true)
+        let interrupted = try await input.value
+        #expect(interrupted.isError == true)
+        let interruptedData = try JSONEncoder().encode(interrupted)
+        #expect(String(decoding: interruptedData, as: UTF8.self).contains("Observe"))
         let late = try await transport.runIndependentInput {
             Issue.record("Input started after EOF")
             return CallTool.Result(content: [])
         }
         #expect(late.isError == true)
+        let lateData = try JSONEncoder().encode(late)
+        #expect(String(decoding: lateData, as: UTF8.self).contains("no input was dispatched"))
         let response = Data(#"{"jsonrpc":"2.0","id":9,"result":{"isError":true,"content":[]}}"#.utf8)
         try await transport.send(response)
         let end = try await messages.next()
@@ -205,4 +272,50 @@ private func waitUntilCompleted(_ probe: CompletionProbe) async -> Bool {
         try? await Task.sleep(for: .milliseconds(5))
     }
     return false
+}
+
+@MainActor
+private final class HeldDragProbe {
+    private(set) var events: [CGEventType] = []
+
+    func drag(
+        holding: CompletionProbe,
+        sink: AsyncStream<IndependentDragInput.Sample>.Continuation) async throws -> ToolResponse
+    {
+        let bounds = CGRect(x: 10, y: 20, width: 400, height: 300)
+        let identity = WindowMutationIdentity(
+            windowID: 88, ownerProcessIdentifier: 44001, ownerProcessStartIdentity: 77, capturedBounds: bounds)
+        let driver = WindowRoutedPointerDriver(
+            hasPostEventAccess: { true },
+            resolveRoute: { _, _, point in .init(identity: identity, bounds: bounds, screenPoint: point) },
+            routeIsCurrent: { _ in true }, processGenerationIsCurrent: { _ in true },
+            stampWindowLocation: { _, _ in true }, postSkyLight: { _, _ in false },
+            postPublic: { event, _ in self.events.append(event.type) },
+            resolveTransport: { _ in .publicCGEvent }, sleep: { _ in })
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lifecycle = ExactWindowHeldPointerLifecycle(
+            laneCoordinator: DesktopOperationLaneCoordinator(coordinationRootURL: root),
+            pointerDriver: driver, processStartIdentityProvider: { _ in 77 },
+            dragSleeper: { duration in
+                await holding.markCompleted()
+                try await Task.sleep(for: duration)
+            })
+        let request = ExactWindowDragRequest(
+            snapshotID: "ps1_0123456789abcdef0123456789abcdef",
+            target: try UIAutomationTarget.ExactWindow(identity: identity, bounds: bounds),
+            from: CGPoint(x: 80, y: 90), to: CGPoint(x: 180, y: 190), durationMilliseconds: 100, steps: 5,
+            phases: .init(holdBeforeMoveMilliseconds: 5000))
+        let input = IndependentDragInput(isBackground: { _ in true }, posted: { sink.yield($0) })
+        do {
+            _ = try await IndependentDragInput.$current.withValue(input) {
+                try await lifecycle.drag(request: request, boundTo: nil)
+            }
+            Issue.record("EOF must interrupt the drag")
+            return .text("unexpected drop")
+        } catch let failure as DesktopActionFailure {
+            #expect(failure.outcome.state == .indeterminate)
+            return try MCPToolResponseMetadataProjector.errorResponse(for: failure, invalidatedSnapshotID: nil)
+        }
+    }
 }

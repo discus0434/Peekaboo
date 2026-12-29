@@ -550,6 +550,7 @@ struct ActionInputDriver: ActionInputDriving {
     private func performAction(
         _ actionName: String,
         on element: any AutomationElementRepresenting,
+        completedScrollPages: Int? = nil,
         beforeMutation: @MainActor () throws -> Void = {}) throws -> UIInputExecutionResult.Action
     {
         if actionName == AXActionNames.kAXPressAction {
@@ -565,6 +566,9 @@ struct ActionInputDriver: ActionInputDriving {
             try Task.checkCancellation()
         }
 
+        if let completedScrollPages {
+            try Self.checkScroll(completed: completedScrollPages)
+        }
         do {
             try element.performAutomationAction(actionName)
             return UIInputExecutionResult.Action(
@@ -576,6 +580,8 @@ struct ActionInputDriver: ActionInputDriving {
                 anchorPoint: element.anchorPoint,
                 elementRole: element.role)
         } catch {
+            // click と scroll は同じ TaskLocal を使うが、ページ数と再送可否は scroll 側で判定する。
+            if completedScrollPages != nil { throw Self.classify(error) }
             throw Self.mutationFailure(error)
         }
     }
@@ -1000,10 +1006,11 @@ extension ActionInputDriver {
     @TaskLocal static var scrollAllowed: (@MainActor @Sendable () -> Bool)?
 
     private static func checkScroll(completed: Int) throws {
-        guard let allowed = scrollAllowed, !allowed() else { return }
+        guard let allowed = scrollAllowed, !allowed() || Task.isCancelled else { return }
         if completed == 0 {
             throw DesktopActionFailure.preDispatchRefusal(
-                reason: .targetUnavailable, message: "Independent AX scroll revoked before dispatch.")
+                reason: Task.isCancelled ? .requestCancelled : .targetUnavailable,
+                message: "Independent AX scroll revoked before dispatch.")
         }
         throw DesktopActionFailure.partial(
             delivery: Self.accessibilityActionDelivery,
@@ -1067,9 +1074,7 @@ extension ActionInputDriver {
             var performed = false
             for action in actions {
                 do {
-                    _ = try self.performAction(action, on: element) {
-                        try Self.checkScroll(completed: completedPages)
-                    }
+                    _ = try self.performAction(action, on: element, completedScrollPages: completedPages)
                     performedActionName = action
                     performed = true
                     completedPages += 1
@@ -1139,9 +1144,7 @@ extension ActionInputDriver {
             var completedPages = 0
             for _ in 0..<requestedPages {
                 do {
-                    _ = try self.performAction(actionName, on: scrollBar) {
-                        try Self.checkScroll(completed: completedPages)
-                    }
+                    _ = try self.performAction(actionName, on: scrollBar, completedScrollPages: completedPages)
                     completedPages += 1
                 } catch let error as ActionInputError {
                     if Self.nativeMutationFailureMayHaveDispatched(error) {

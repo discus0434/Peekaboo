@@ -509,6 +509,12 @@ final class ExactWindowHeldPointerLifecycle {
                 targetIdentity: target)
         } catch {
             _ = try? await self.disconnect(owner: owner)
+            // primer 後の取消は既に送出件数付きの失敗。未送出が確実な開始拒否だけを区別する。
+            if IndependentDragInput.current != nil,
+               let refusal = error as? ExactWindowHeldPointerLifecycleError, refusal == .cancelledBeforeDispatch
+            {
+                throw self.preDispatchTerminalFailure(.lifecycle(refusal)).attributed(to: target.actionTargetReceipt)
+            }
             if let failure = error as? DesktopActionFailure {
                 if failure.outcome.dispatchState.mutationDispatched, failure.outcome.state != .indeterminate {
                     // Split holds retain their existing cleanup contract. A one-shot drag has

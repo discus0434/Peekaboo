@@ -969,9 +969,9 @@ extension WindowRoutedPointerDriverTests {
         #expect(specifications.isEmpty)
     }
 
-    @Test(arguments: [0, 1, 49])
+    @Test(arguments: [0, 1, 49], [false, true])
     @MainActor
-    func `independent wheel stops on activation without replay`(prefix: Int) async {
+    func `independent wheel stops on activation or cancellation`(prefix: Int, cancel: Bool) async {
         @MainActor final class State {
             var posts = 0
         }
@@ -987,26 +987,31 @@ extension WindowRoutedPointerDriverTests {
             applicationIsVisible: { _ in true },
             windowIsVisible: { _ in true },
             sleep: { _ in })
-        let input = IndependentDragInput(isBackground: { pid in pid == 42 && state.posts < prefix }, posted: { _ in })
-        do {
-            try await IndependentDragInput.$current.withValue(input) {
-                _ = try await driver.scroll(
-                    at: receipt.screenPoint, direction: .down, ticks: 50,
-                    targetProcessIdentifier: receipt.identity.ownerProcessIdentifier,
-                    targetWindowID: CGWindowID(receipt.identity.windowID),
-                    expectedWindowIdentity: receipt.identity, expectedWindowBounds: receipt.bounds)
+        let input = IndependentDragInput(isBackground: { pid in
+            if cancel, state.posts == prefix { withUnsafeCurrentTask { $0?.cancel() } }
+            return pid == 42 && (cancel || state.posts < prefix)
+        }, posted: { _ in })
+        await Task { @MainActor in
+            do {
+                try await IndependentDragInput.$current.withValue(input) {
+                    _ = try await driver.scroll(
+                        at: receipt.screenPoint, direction: .down, ticks: 50,
+                        targetProcessIdentifier: receipt.identity.ownerProcessIdentifier,
+                        targetWindowID: CGWindowID(receipt.identity.windowID),
+                        expectedWindowIdentity: receipt.identity, expectedWindowBounds: receipt.bounds)
+                }
+                Issue.record("Expected activation to stop the wheel")
+            } catch let failure as DesktopActionFailure {
+                #expect(failure.outcome.dispatchState.mutationDispatched == (prefix > 0))
+                if prefix > 0 {
+                    #expect(failure.outcome.state == .partial)
+                    #expect(failure.outcome.dispatchState.unitCount?.rawValue == prefix)
+                    #expect(failure.outcome.retrySafety == .unsafe)
+                }
+            } catch {
+                Issue.record("Unexpected error: \(error)")
             }
-            Issue.record("Expected activation to stop the wheel")
-        } catch let failure as DesktopActionFailure {
-            #expect(failure.outcome.dispatchState.mutationDispatched == (prefix > 0))
-            if prefix > 0 {
-                #expect(failure.outcome.state == .partial)
-                #expect(failure.outcome.dispatchState.unitCount?.rawValue == prefix)
-                #expect(failure.outcome.retrySafety == .unsafe)
-            }
-        } catch {
-            Issue.record("Unexpected error: \(error)")
-        }
+        }.value
         #expect(state.posts == prefix)
     }
 

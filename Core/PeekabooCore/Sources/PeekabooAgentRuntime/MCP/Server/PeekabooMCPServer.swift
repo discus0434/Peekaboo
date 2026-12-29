@@ -379,6 +379,8 @@ public actor PeekabooMCPServer {
         }
         sink.finish()
         await writer
+        // EOF 時も保持側が返した送出件数を transport に渡す。成功応答は取消で止める。
+        if case let .success(response) = result, response.isError { return response }
         try Task.checkCancellation()
         return try result.get()
     }

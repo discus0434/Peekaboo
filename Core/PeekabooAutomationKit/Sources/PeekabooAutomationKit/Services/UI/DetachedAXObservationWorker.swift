@@ -694,11 +694,19 @@ enum DetachedAXObservationWorker {
 }
 
 extension DetachedAXObservationWorker {
+    // 50ms は経路全体で共有する。ドラッグ中は表示用のヘルプ等を毎回 AX に要求しない。
+    // AXValue は選択状態の代替値、AXDescription はラベルの代替値なので照合に必要。
+    static let dragRouteAttributeNames = [
+        kAXPositionAttribute, kAXSizeAttribute, kAXRoleAttribute, kAXTitleAttribute, "AXLabel",
+        kAXValueAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute, kAXSelectedAttribute, kAXFocusedAttribute,
+    ]
+
     static func bindDragRoute(
         to detected: inout DetectedElement, reference element: AXUIElement, label: String?, identifier: String?)
     {
         guard detected.needsDragRouteProbe else { return }
         // 同名・同じ位置の別タブを拾わない。元の AX 参照が失効した場合も停止する。
+        let names = Self.dragRouteAttributeNames
         let reference = RetainedFocusElement(element: element)
         let expected = DragRouteIdentity(
             frame: detected.bounds, role: detected.attributes["role"], title: detected.attributes["title"],
@@ -710,11 +718,11 @@ extension DetachedAXObservationWorker {
             guard let timeout = Self.remainingMessagingTimeout(until: deadline),
                   AXUIElementSetMessagingTimeout(element, timeout) == .success,
                   AXUIElementCopyMultipleAttributeValues(
-                      element, Self.descriptorAttributeNames as CFArray, [], &raw) == .success,
+                      element, names as CFArray, [], &raw) == .success,
                   let values = raw as? [Any],
-                  Self.descriptorReadDisposition(error: .success, values: values) == .values,
+                  Self.multiAttributeReadDisposition(error: .success, values: values, attributeNames: names) == .values,
                   let current = Self.decodeDescriptor(
-                      Dictionary(uniqueKeysWithValues: zip(Self.descriptorAttributeNames, values))).descriptor
+                      Dictionary(uniqueKeysWithValues: zip(names, values))).descriptor
             else { return nil }
             return DragRouteIdentity(
                 frame: current.frame, role: current.role, title: current.title,

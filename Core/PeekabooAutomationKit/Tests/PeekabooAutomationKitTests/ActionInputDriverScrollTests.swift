@@ -150,6 +150,30 @@ extension ActionInputDriverTests {
     }
 
     @MainActor
+    @Test(arguments: [0, 1])
+    func `cancellation during AX scroll validation stops before writing`(prefix: Int) async {
+        await Task { @MainActor in
+            let element = ActionInputMockAutomationElement(
+                role: AXRoleNames.kAXScrollAreaRole, actionNames: ["AXScrollDownByPage"])
+            do {
+                try ActionInputDriver.$scrollAllowed.withValue({
+                    if element.performedActions.count == prefix { withUnsafeCurrentTask { $0?.cancel() } }
+                    return true
+                }) {
+                    _ = try ActionInputDriver().tryScrollForTesting(element: element, direction: .down, pages: 3)
+                }
+                Issue.record("Expected cancellation")
+            } catch let failure as DesktopActionFailure {
+                #expect(failure.outcome.dispatchState.mutationDispatched == (prefix > 0))
+                if prefix > 0 { #expect(failure.outcome.dispatchState.unitCount == .one) }
+            } catch {
+                Issue.record("Unexpected error: \(error)")
+            }
+            #expect(element.attemptedActions.count == prefix)
+        }.value
+    }
+
+    @MainActor
     @Test
     func `multi page scroll reports every accepted page unit`() throws {
         let element = ActionInputMockAutomationElement(
@@ -196,8 +220,8 @@ extension ActionInputDriverTests {
     }
 
     @MainActor
-    @Test
-    func `ambiguous page failure counts the possible unit and stops fallback`() {
+    @Test(arguments: [false, true])
+    func `ambiguous page failure counts the possible unit and stops fallback`(independent: Bool) {
         let scrollBar = ActionInputMockAutomationElement(
             role: AXRoleNames.kAXScrollBarRole,
             frame: CGRect(x: 300, y: 0, width: 16, height: 400),
@@ -212,7 +236,13 @@ extension ActionInputDriverTests {
             sequencedActionFailure: AccessibilitySystemError(.cannotComplete))
 
         do {
-            _ = try ActionInputDriver().tryScrollForTesting(element: scrollArea, direction: .down, pages: 3)
+            let input = IndependentDragInput(isBackground: { _ in true }, posted: { _ in })
+            let allowScroll: @MainActor @Sendable () -> Bool = { true }
+            try IndependentDragInput.$current.withValue(independent ? input : nil) {
+                try ActionInputDriver.$scrollAllowed.withValue(independent ? allowScroll : nil) {
+                    _ = try ActionInputDriver().tryScrollForTesting(element: scrollArea, direction: .down, pages: 3)
+                }
+            }
             Issue.record("Expected a typed indeterminate page-scroll failure")
         } catch let failure as DesktopActionFailure {
             #expect(failure.outcome.state == .indeterminate)
