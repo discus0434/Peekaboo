@@ -193,8 +193,8 @@ struct ExactWindowDragPhasesTests {
         #expect(recorder.types.filter { $0 == .leftMouseUp }.count == 1)
     }
 
-    @Test(arguments: ["hold", "move", "focus", "lost", "unchanged"])
-    func `selected tab stays pinned even when PID and window stay unchanged`(change: String) async throws {
+    @Test(arguments: ["hold", "move", "focus", "lost", "window", "unchanged"])
+    func `independent drag pins both window and selected tab`(change: String) async throws {
         let recorder = TimelineRecorder()
         let gate = change == "hold" ? DragPhaseGate() : nil
         let fixture = try DragPhaseFixture(recorder: recorder, watchdogGate: gate)
@@ -208,6 +208,8 @@ struct ExactWindowDragPhasesTests {
                 live.selected = false
             }
             if recorder.preparing == .leftMouseDragged {
+                // AX 応答の間に窓だけが移動し、タブの情報は一致する場合。
+                if change == "window" { recorder.windowCurrent = false }
                 if change == "move" {
                     live.selected = false
                 }
@@ -414,6 +416,7 @@ private final class TimelineRecorder {
     }
 
     var cancelCaller: (() -> Void)?
+    var windowCurrent = true
     var pendingTickDelivered = false
     var nextTickStarted = false
     var sleepInterrupted = false
@@ -496,7 +499,7 @@ private struct DragPhaseFixture {
         let driver = WindowRoutedPointerDriver(
             hasPostEventAccess: { true },
             resolveRoute: { _, _, _ in route },
-            routeIsCurrent: { _ in true },
+            routeIsCurrent: { _ in recorder.windowCurrent },
             processGenerationIsCurrent: { _ in recorder.types.count < generationLimit },
             makeEvent: { specification, point in
                 if let cancelAtMove, specification.type == .leftMouseDragged,

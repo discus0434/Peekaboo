@@ -704,7 +704,13 @@ struct WindowRoutedPointerDriver {
         let input = IndependentDragInput.current
         if let phase, let input {
             // AX 応答待ちにも PID の再利用があり得る。解放を含め世代の最終確認はその後に置く。
-            revoked = !input.permits(receipt.identity.ownerProcessIdentifier)
+            let pid = receipt.identity.ownerProcessIdentifier
+            revoked = !input.permits(pid)
+            // AX の応答待ちに窓だけが移動しても PID は変わらない。窓照合中の前面復帰も検出する。
+            // 終端 up は窓が変わっても、押下を受けた同一世代に一度だけ返す。
+            if phase != .up, !revoked {
+                revoked = !self.routeIsCurrent(receipt) || !input.isBackground(pid)
+            }
             guard self.processGenerationIsCurrent(receipt) else {
                 if postedEventCount > 0 {
                     throw InputDeliveryIndeterminateError(
