@@ -167,7 +167,7 @@ struct AXTreeCollector {
             attributes["isFocused"] = String(isFocused)
         }
 
-        let detectedElement = DetectedElement(
+        var detectedElement = DetectedElement(
             id: elementId,
             type: elementType,
             label: label,
@@ -177,6 +177,9 @@ struct AXTreeCollector {
             isSelected: descriptor.isSelected,
             attributes: attributes)
 
+        DetachedAXObservationWorker.bindDragRoute(
+            to: &detectedElement, reference: element.underlyingElement,
+            label: descriptor.label, identifier: descriptor.identifier)
         state.elements.append(detectedElement)
         state.elementIdMap[elementId] = detectedElement
 

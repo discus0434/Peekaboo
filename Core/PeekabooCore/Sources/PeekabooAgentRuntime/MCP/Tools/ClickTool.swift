@@ -3,6 +3,7 @@ import Foundation
 import MCP
 import os.log
 import PeekabooAutomation
+import PeekabooAutomationKit
 import PeekabooFoundation
 import TachikomaMCP
 
@@ -84,6 +85,7 @@ public struct ClickTool: MCPTool {
                 "triple": SchemaBuilder.boolean(
                     description: "Optional. Triple-click instead of single click.",
                     default: false),
+                "moltIndependentInput": SchemaBuilder.boolean(),
                 "foreground": SchemaBuilder.boolean(
                     description: "Use foreground/shared-pointer delivery. Background delivery is the default.",
                     default: false),
@@ -114,6 +116,11 @@ public struct ClickTool: MCPTool {
         let request: ClickRequest
         do {
             request = try ClickRequest(arguments: arguments)
+            if arguments.getBool("moltIndependentInput") == true {
+                guard request.deliveryMode == .background, request.modifiers.isEmpty,
+                      IndependentDragInput.current != nil, self.context.automation is UIAutomationService
+                else { throw ClickToolError("Independent click requires local background input.") }
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as ClickToolError {

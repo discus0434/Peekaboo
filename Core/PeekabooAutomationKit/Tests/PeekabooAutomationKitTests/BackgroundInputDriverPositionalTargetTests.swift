@@ -9,6 +9,26 @@ import Testing
 /// Single left positional clicks use accessibility actions. Pixel right- and double-clicks use
 /// exact-window routed events and are covered separately by `WindowRoutedPointerDriverTests`.
 struct BackgroundInputDriverPositionalTargetTests {
+    @Test(arguments: [BackgroundInputDriver.PositionalClickAction.press, .select, .focus, .showMenu])
+    @MainActor
+    func `independent positional AX refuses on activation without mutation`(
+        action: BackgroundInputDriver.PositionalClickAction) async
+    {
+        let element = PositionalMockElement(
+            supportedActions: [AXActionNames.kAXPressAction, AXActionNames.kAXShowMenuAction],
+            isFocusedSettable: true, isSelectedSettable: true)
+        let input = IndependentDragInput(isBackground: { _ in false }, posted: { _ in })
+        await IndependentDragInput.$current.withValue(input) {
+            let failure = await #expect(throws: DesktopActionFailure.self) {
+                try await BackgroundInputDriver.performPositionalClickAction(action, on: element, targetPID: 42)
+            }
+            #expect(failure?.outcome.state == .refused)
+        }
+        #expect(element.performedActions.isEmpty)
+        #expect(element.setFocusedValues.isEmpty)
+        #expect(element.setSelectedValues.isEmpty)
+    }
+
     @Test(arguments: [BackgroundInputDriver.PositionalClickAction.focus, .select], [false, true])
     @MainActor
     func `positional value policy is checked before focus or selection setters`(

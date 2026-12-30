@@ -195,6 +195,7 @@ struct WindowRoutedPointerDriver {
             receipt: receipt,
             clickGroup: clickGroup,
             transport: transport,
+            phase: .primer,
             postedEventCount: &postedEventCount)
         await self.sleep(.milliseconds(12))
 
@@ -228,14 +229,17 @@ struct WindowRoutedPointerDriver {
                 receipt: receipt,
                 clickGroup: clickGroup,
                 transport: transport,
+                phase: .down,
                 postedEventCount: &postedEventCount)
             await self.sleep(.milliseconds(28))
+            let revoked: Bool
             do {
-                try self.post(
+                revoked = try self.post(
                     up,
                     receipt: receipt,
                     clickGroup: clickGroup,
                     transport: transport,
+                    phase: .up,
                     postedEventCount: &postedEventCount)
             } catch {
                 try self.releaseAfterInterruptedDown(
@@ -248,6 +252,12 @@ struct WindowRoutedPointerDriver {
                     cause: error)
             }
 
+            // up は送出済み。cleanup の catch に入れると同じ解放を二度送ってしまう。
+            if revoked {
+                throw InputDeliveryIndeterminateError(
+                    operation: .click, emittedUnitCount: postedEventCount,
+                    causeDescription: "Independent click revoked during button hold; paired mouse-up dispatched")
+            }
             guard pairIndex + 1 < count else { continue }
             await self.sleep(.milliseconds(80))
         }
@@ -321,7 +331,10 @@ struct WindowRoutedPointerDriver {
     }
 
     /// Posts the routing primer and mouse-down while the caller owns the exact-window lane.
-    func postHeldDown(_ dispatch: HeldPointerDispatch) async throws -> Int {
+    func postHeldDown(
+        _ dispatch: HeldPointerDispatch,
+        checkAdmission: @MainActor () throws -> Void) async throws -> Int
+    {
         var postedEventCount = 0
         let primer = EventSpecification(
             type: .mouseMoved,
@@ -333,14 +346,17 @@ struct WindowRoutedPointerDriver {
             receipt: dispatch.receipt,
             clickGroup: dispatch.clickGroup,
             transport: dispatch.transport,
+            phase: .primer, checkAdmission: checkAdmission,
             postedEventCount: &postedEventCount)
         await self.sleep(.milliseconds(12))
         do {
+            try checkAdmission()
             try self.post(
                 dispatch.down,
                 receipt: dispatch.receipt,
                 clickGroup: dispatch.clickGroup,
                 transport: dispatch.transport,
+                phase: .down, checkAdmission: checkAdmission,
                 postedEventCount: &postedEventCount)
         } catch {
             throw InputDeliveryIndeterminateError(
@@ -354,15 +370,16 @@ struct WindowRoutedPointerDriver {
 
     /// Releases only to the original live process generation. Window drift is deliberately ignored
     /// for cleanup because the matching generation received the down event; PID recycling is not.
-    func postHeldRelease(_ dispatch: HeldPointerDispatch) throws -> Int {
+    func postHeldRelease(_ dispatch: HeldPointerDispatch) throws -> (units: Int, revoked: Bool) {
         var postedEventCount = 0
-        try self.postRelease(
+        let revoked = try self.postRelease(
             dispatch.up,
             receipt: dispatch.receipt,
             clickGroup: dispatch.clickGroup,
             transport: dispatch.transport,
+            phase: .up,
             postedEventCount: &postedEventCount)
-        return postedEventCount
+        return (postedEventCount, revoked)
     }
 
     /// Advances a held route only after this one drag sample has been accepted. Cleanup retains
@@ -390,6 +407,7 @@ struct WindowRoutedPointerDriver {
             receipt: receipt,
             clickGroup: dispatch.clickGroup,
             transport: dispatch.transport,
+            phase: .move,
             postedEventCount: &count)
         return HeldPointerDispatch(
             receipt: receipt,
@@ -571,6 +589,18 @@ struct WindowRoutedPointerDriver {
         transport: WindowRoutedPointerTransport,
         postedEventCount: inout Int) throws
     {
+        // 可視性は本人が対象に戻っても変わらない。両 transport の直前で毎回判定する。
+        if let input = IndependentDragInput.current,
+           !self.scrollRouteIsCurrent(receipt) || !input.isBackground(receipt.identity.ownerProcessIdentifier) ||
+           Task.isCancelled
+        {
+            if postedEventCount == 0 {
+                throw DesktopActionFailure.preDispatchRefusal(
+                    reason: Task.isCancelled ? .requestCancelled : .targetUnavailable,
+                    message: "Independent wheel revoked before dispatch.")
+            }
+            throw Self.scrollDispatchFailure(eventCount: postedEventCount, cause: "Independent wheel revoked")
+        }
         switch transport {
         case .publicCGEvent:
             self.postPublic(event, receipt.identity.ownerProcessIdentifier)
@@ -610,28 +640,36 @@ struct WindowRoutedPointerDriver {
             causeDescription: cause)
     }
 
+    @discardableResult
     private func post(
         _ specification: EventSpecification,
         receipt: RouteReceipt,
         clickGroup: Int64,
         transport: WindowRoutedPointerTransport,
-        postedEventCount: inout Int) throws
+        phase: IndependentDragInput.Sample.Phase? = nil,
+        checkAdmission: @MainActor () throws -> Void = {},
+        postedEventCount: inout Int) throws -> Bool
     {
         try self.requireCurrentRoute(receipt, afterPosting: postedEventCount)
-        try self.postPrepared(
+        return try self.postPrepared(
             specification,
             receipt: receipt,
             clickGroup: clickGroup,
             transport: transport,
+            phase: phase,
+            checkAdmission: checkAdmission,
             postedEventCount: &postedEventCount)
     }
 
+    @discardableResult
     private func postPrepared(
         _ specification: EventSpecification,
         receipt: RouteReceipt,
         clickGroup: Int64,
         transport: WindowRoutedPointerTransport,
-        postedEventCount: inout Int) throws
+        phase: IndependentDragInput.Sample.Phase? = nil,
+        checkAdmission: @MainActor () throws -> Void = {},
+        postedEventCount: inout Int) throws -> Bool
     {
         guard let event = self.makeEvent(specification, receipt.screenPoint) else {
             if postedEventCount > 0 {
@@ -660,6 +698,47 @@ struct WindowRoutedPointerDriver {
         Self.setIntegerField(3, clickState: specification.buttonNumber, on: event)
         Self.setIntegerField(7, clickState: 3, on: event)
 
+        // primer 後にも待機があるため、各 post の直前で再判定する。
+        // 前面に戻っても同一世代への終端 up は止めない。
+        var revoked = false
+        let input = IndependentDragInput.current
+        if let phase, let input {
+            // AX 応答待ちにも PID の再利用があり得る。解放を含め世代の最終確認はその後に置く。
+            let pid = receipt.identity.ownerProcessIdentifier
+            revoked = !input.permits(pid)
+            // AX の応答待ちに窓だけが移動しても PID は変わらない。窓照合中の前面復帰も検出する。
+            // 終端 up は窓が変わっても、押下を受けた同一世代に一度だけ返す。
+            if phase != .up, !revoked {
+                revoked = !self.routeIsCurrent(receipt) || !input.isBackground(pid)
+            }
+            guard self.processGenerationIsCurrent(receipt) else {
+                if postedEventCount > 0 {
+                    throw InputDeliveryIndeterminateError(
+                        operation: .click, emittedUnitCount: postedEventCount,
+                        causeDescription: "Independent pointer process generation changed")
+                }
+                throw PeekabooError.snapshotStale("Independent pointer process generation changed")
+            }
+            // 保持開始は別タスク。AX 照合中の EOF は呼び出し元の beginCancelled に届く。
+            // 終端 up だけは取消後も同じ世代へ送る。
+            if phase != .up {
+                try checkAdmission()
+                try Self.checkCancellation(afterPosting: postedEventCount)
+            }
+            if revoked, phase == .primer {
+                throw DesktopActionFailure.preDispatchRefusal(
+                    reason: .targetUnavailable,
+                    message: "Independent pointer route revoked; no input was dispatched.")
+            }
+            if revoked, phase == .down {
+                throw InputDeliveryIndeterminateError(
+                    operation: .click, emittedUnitCount: postedEventCount,
+                    causeDescription: "Independent pointer revoked before mouse-down")
+            }
+            if revoked, phase != .up {
+                throw ExactWindowHeldPointerLifecycleError.operationFailed("Held pointer stopped: revoked")
+            }
+        }
         // A logical event is posted exactly once. AppKit consumes the public PID route while
         // Chromium/Catalyst require SkyLight's activity-monitor path; broadcasting to both makes
         // some AppKit controls observe duplicate clicks.
@@ -679,6 +758,10 @@ struct WindowRoutedPointerDriver {
             }
         }
         postedEventCount += 1
+        if let phase, let input {
+            input.posted(.init(phase: phase, x: receipt.screenPoint.x, y: receipt.screenPoint.y))
+        }
+        return revoked
     }
 
     /// A routed mouse-down can put AppKit into a nested tracking loop. If exact-window validation
@@ -720,22 +803,25 @@ struct WindowRoutedPointerDriver {
                 "non-cancellably to the original generation. \(cause.localizedDescription)")
     }
 
+    @discardableResult
     private func postRelease(
         _ specification: EventSpecification,
         receipt: RouteReceipt,
         clickGroup: Int64,
         transport: WindowRoutedPointerTransport,
-        postedEventCount: inout Int) throws
+        phase: IndependentDragInput.Sample.Phase? = nil,
+        postedEventCount: inout Int) throws -> Bool
     {
         guard self.processGenerationIsCurrent(receipt) else {
             throw PeekabooError.operationError(
                 message: "Original process generation disappeared before mouse-up cleanup")
         }
-        try self.postPrepared(
+        return try self.postPrepared(
             specification,
             receipt: receipt,
             clickGroup: clickGroup,
             transport: transport,
+            phase: phase,
             postedEventCount: &postedEventCount)
     }
 

@@ -206,11 +206,25 @@ public final class ScrollService {
                         throw ActionInputError.unsupported(.missingElement)
                     }
                     do {
-                        return try self.actionInputDriver.tryScroll(
-                            element: preparedElement,
-                            direction: request.direction,
-                            pages: Self.actionScrollPages(amount: request.amount, strategy: strategy),
-                            scrollBarScope: request.point == nil ? .targetDescendants : .explicitOwner)
+                        let allowed: (@MainActor @Sendable () -> Bool)?
+                        if let input = IndependentDragInput.current {
+                            guard let window = captureReceipt.exactWindow else {
+                                throw PeekabooError.snapshotStale("Independent scroll requires an exact window")
+                            }
+                            allowed = {
+                                self.exactWindowIdentityValidator(window.identity, window.bounds) &&
+                                    input.isBackground(window.identity.ownerProcessIdentifier)
+                            }
+                        } else {
+                            allowed = nil
+                        }
+                        return try ActionInputDriver.$scrollAllowed.withValue(allowed) {
+                            try self.actionInputDriver.tryScroll(
+                                element: preparedElement,
+                                direction: request.direction,
+                                pages: Self.actionScrollPages(amount: request.amount, strategy: strategy),
+                                scrollBarScope: request.point == nil ? .targetDescendants : .explicitOwner)
+                        }
                     } catch let error as ActionInputError {
                         guard case .unsupported = error,
                               let exactWindow = captureReceipt.exactWindow,

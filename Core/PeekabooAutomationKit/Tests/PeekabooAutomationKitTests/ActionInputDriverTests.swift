@@ -644,6 +644,23 @@ extension ActionInputDriverTests {
 
     @MainActor
     @Test
+    func `independent AXPress failure cannot trigger synthetic replay`() async {
+        let element = ActionInputMockAutomationElement(
+            role: AXRoleNames.kAXButtonRole,
+            actionNames: [AXActionNames.kAXPressAction],
+            actionErrors: [AXActionNames.kAXPressAction: AccessibilitySystemError(.cannotComplete)])
+        let input = IndependentDragInput(isBackground: { _ in true }, posted: { _ in })
+        await IndependentDragInput.$current.withValue(input) {
+            let failure = await #expect(throws: InputDeliveryIndeterminateError.self) {
+                try await ActionInputDriver().tryClickForTesting(element: element)
+            }
+            #expect(failure?.retrySafe == false)
+        }
+        #expect(element.attemptedActions == [AXActionNames.kAXPressAction])
+    }
+
+    @MainActor
+    @Test
     func `right click target unavailable becomes fallback eligible`() async throws {
         let element = ActionInputMockAutomationElement(
             role: AXRoleNames.kAXButtonRole,
@@ -798,6 +815,58 @@ extension ActionInputDriverTests {
             role: AXRoleNames.kAXTextFieldRole,
             isValueSettable: true,
             isFocusedSettable: false))
+    }
+
+    @MainActor
+    @Test
+    func `owner returns after resolution without changing the window or field`() async throws {
+        @MainActor final class Front { var pid: pid_t? = 8 }
+        let front = Front()
+        let input = IndependentElementInput(pid: 7, frontmost: { front.pid })
+        let driver = ActionInputDriver(observationDelay: {})
+        let field = ActionInputMockAutomationElement(role: "AXTextArea", value: "old", isValueSettable: true)
+        field.isTextSelectionSettable = true
+        field.textSelectionRange = TextSelectionRange(location: 0, length: 0)
+        let row = ActionInputMockAutomationElement(role: "AXRow", isSelectedSettable: true, selectedValue: false)
+        let slider = ActionInputMockAutomationElement(role: "AXSlider", actionNames: ["AXIncrement", "AXDecrement"])
+        try await IndependentElementInput.$current.withValue(input) {
+            try input.validate()
+            let failure = await #expect(throws: DesktopActionFailure.self) {
+                _ = try await driver.trySetValueForTesting(element: field, value: .string("new")) {
+                    front.pid = 7
+                }
+            }
+            #expect(failure?.outcome.dispatchState == DesktopActionOutcome.DispatchState.none)
+            #expect(field.setValues.isEmpty)
+            front.pid = 8
+            var checks = 0
+            await #expect(throws: DesktopActionFailure.self) {
+                _ = try await driver.selectText(element: field, request: .init(text: "old")) {
+                    checks += 1
+                    if checks == 3 {
+                        front.pid = 7
+                    }
+                }
+            }
+            #expect(checks == 3)
+            #expect(field.selectionWrites.isEmpty)
+            for action in slider.actionNames {
+                #expect(throws: DesktopActionFailure.self) {
+                    _ = try driver.tryPerformActionForTesting(element: slider, actionName: action)
+                }
+            }
+            #expect(slider.performedActions.isEmpty)
+            front.pid = nil
+            await #expect(throws: DesktopActionFailure.self) {
+                _ = try await driver.trySetValueForTesting(element: row, value: .string("true"))
+            }
+            #expect(row.setSelectedValues.isEmpty)
+            front.pid = 8
+            _ = try await driver.trySetValueForTesting(element: field, value: .string("new"))
+        }
+        front.pid = 7
+        _ = try await driver.trySetValueForTesting(element: field, value: .string("authorized"))
+        #expect(field.setValues == [.string("new"), .string("authorized")])
     }
 
     @MainActor

@@ -518,6 +518,46 @@ struct ClickServiceTargetResolutionTests {
         }
     }
 
+    @Test(arguments: [ClickType.single, .right], [false, true])
+    @MainActor
+    func `independent AX click checks at mutation and never opens menus`(kind: ClickType, returned: Bool) async throws {
+        let pid = getpid()
+        let tracker = ClickWindowTracker(bounds: Self.testWindowBounds)
+        try await WindowMovementTrackingProviderScope.withProvider(tracker) {
+            let detectionResult = Self.backgroundButtonDetection(processIdentifier: pid)
+            @MainActor final class State { var front = false }
+            let state = State()
+            let action = ClickSuccessfulActionInputDriver(beforeAction: { state.front = returned })
+            let synthetic = ClickRecordingSyntheticInputDriver()
+            let resolver = ClickFixedAutomationElementResolver()
+            let service = try await ClickService(
+                snapshotManager: InMemorySnapshotManager.containing(detectionResult),
+                inputPolicy: UIInputPolicy(defaultStrategy: .actionFirst),
+                actionInputDriver: action,
+                syntheticInputDriver: synthetic,
+                automationElementResolver: resolver,
+                exactWindowIdentityValidator: { _, _ in true })
+
+            let input = IndependentDragInput(
+                isBackground: { target in target == pid && !state.front },
+                posted: { _ in })
+            try await IndependentDragInput.$current.withValue(input) {
+                do {
+                    _ = try await service.click(
+                        target: .elementId("B1"), clickType: kind,
+                        snapshotId: Self.snapshotID, targetProcessIdentifier: pid)
+                    #expect(kind == .single && !returned)
+                } catch let failure as DesktopActionFailure {
+                    #expect(failure.outcome.state == .refused)
+                    #expect(kind == .right || returned)
+                }
+            }
+            #expect(action.clickCount == (kind == .single && !returned ? 1 : 0))
+            #expect(action.rightClickCount == 0)
+            #expect(synthetic.events.isEmpty)
+        }
+    }
+
     @Test
     @MainActor
     func `background element click succeeds through AX action without synthesis`() async throws {
@@ -1434,19 +1474,25 @@ private final class ClickWindowRootResolver: AutomationWindowRootResolving {
 
 @MainActor
 private final class ClickSuccessfulActionInputDriver: ActionInputDriving {
+    private let beforeAction: (() -> Void)?
     private let afterAction: (() -> Void)?
     private(set) var clickCount = 0
     private(set) var rightClickCount = 0
     private(set) var performedActionNames: [String] = []
 
-    init(afterAction: (() -> Void)? = nil) {
+    init(beforeAction: (() -> Void)? = nil, afterAction: (() -> Void)? = nil) {
+        self.beforeAction = beforeAction
         self.afterAction = afterAction
     }
 
     func tryClick(
         element _: AutomationElement,
-        beforeMutation _: @MainActor () throws -> Void) throws -> UIInputExecutionResult.Action
+        beforeMutation: @MainActor () throws -> Void) throws -> UIInputExecutionResult.Action
     {
+        if let beforeAction {
+            beforeAction()
+            try beforeMutation()
+        }
         self.clickCount += 1
         self.performedActionNames.append(AXActionNames.kAXPressAction)
         self.afterAction?()

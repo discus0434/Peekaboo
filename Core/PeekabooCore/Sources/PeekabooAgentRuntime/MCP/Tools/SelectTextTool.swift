@@ -16,6 +16,7 @@ public struct SelectTextTool: MCPTool {
 
     public var inputSchema: Value {
         SchemaBuilder.object(properties: [
+            "moltIndependentInput": SchemaBuilder.boolean(),
             "on": SchemaBuilder.string(description: "Observed element ID or unique query."),
             "text": SchemaBuilder.string(description: "Nonempty literal text to match, without Unicode normalization."),
             "prefix": SchemaBuilder.string(description: "Literal context immediately before the match."),
@@ -71,6 +72,7 @@ public struct SelectTextTool: MCPTool {
                 selectionType: mode)
             let (result, invalidated) = try await MCPElementActionSnapshotAuthority.withConfirmedMutation(
                 snapshot: snapshot,
+                arguments: arguments,
                 expectedTarget: expected,
                 context: self.context,
                 operation: "Select text",

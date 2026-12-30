@@ -43,6 +43,11 @@ struct DragRequest {
             throw DragToolError("Invalid button '\(buttonName)'. Use 'left' or 'right'.")
         }
 
+        // A secondary down alone can open a menu. Ordinary exact-window drags have no independent marker.
+        if arguments.getValue(for: "moltIndependentInput") != nil, button != .left {
+            throw DragToolError("Independent drag requires the left mouse button.")
+        }
+
         let durationOverride = try arguments.validatedInt("duration")
         let stepsOverride = try arguments.validatedInt("steps")
 

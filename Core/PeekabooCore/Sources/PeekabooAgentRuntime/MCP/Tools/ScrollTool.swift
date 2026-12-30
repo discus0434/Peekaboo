@@ -28,6 +28,7 @@ public struct ScrollTool: MCPTool {
     public var inputSchema: Value {
         SchemaBuilder.object(
             properties: [
+                "moltIndependentInput": SchemaBuilder.boolean(),
                 "direction": SchemaBuilder.string(
                     description: "Scroll direction: up (content moves up), down (content moves down), left, or right.",
                     enum: ["up", "down", "left", "right"]),
@@ -67,6 +68,12 @@ public struct ScrollTool: MCPTool {
     public func execute(arguments: ToolArguments) async throws -> ToolResponse {
         do {
             let request = try self.parseRequest(arguments: arguments)
+            if arguments.getBool("moltIndependentInput") == true {
+                // Bridge 先にはローカルの送出ガードを伝播できない。
+                guard !request.foreground, request.snapshotId != nil,
+                      IndependentDragInput.current != nil, self.context.automation is UIAutomationService
+                else { throw ScrollToolValidationError("Independent scroll requires local background input.") }
+            }
             return try await self.performScroll(request: request)
         } catch let error as ScrollToolValidationError {
             return MCPToolResponseMetadataProjector.preDispatchRefusalResponse(

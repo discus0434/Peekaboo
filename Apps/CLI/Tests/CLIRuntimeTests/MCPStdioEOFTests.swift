@@ -5,6 +5,24 @@ import Testing
 
 struct MCPStdioEOFTests {
     @Test(.timeLimit(.minutes(1)))
+    func `independent drag without a progress token returns one protocol error before EOF`() async throws {
+        try #require(TestChildProcess.canLocatePeekabooBinary())
+        // 実際の入力先は指定せず、CLI の要求解析で拒否されることだけを確かめる。
+        let request = #"{"jsonrpc":"2.0","method":"tools/call","id":71,"params":{"name":"drag","# +
+            #""arguments":{"snapshot":"A","moltIndependentInput":"A"}}}"# + "\n"
+        let child = try await TestChildProcess.runPeekaboo(["mcp", "--no-remote"], standardInput: request)
+        #expect(child.status == .exited(0))
+        let lines = child.standardOutput.split(separator: "\n")
+        #expect(lines.count == 1)
+        let line = try #require(lines.first)
+        let response = try #require(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+        #expect(response["id"] as? Int == 71)
+        let error = try #require(response["error"] as? [String: Any])
+        #expect(error["code"] as? Int == -32602)
+        #expect((error["message"] as? String)?.contains("progressToken") == true)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
     func `one-shot stdio request flushes its response before EOF exit`() async throws {
         guard TestChildProcess.canLocatePeekabooBinary() else {
             Issue.record("Build peekaboo (or set PEEKABOO_CLI_BINARY) before running CLI runtime tests.")

@@ -741,7 +741,7 @@ extension ExactWindowHeldPointerLifecycleTests {
         }
         let terminal = try await fixture.lifecycle.release(owner: owner, receipt: started.payload)
         #expect(terminal.lifecycleDispatchedUnitCount == 3)
-        #expect(throws: ExactWindowHeldPointerLifecycleError.self) {
+        #expect(throws: ExactWindowHeldPointerLifecycleError.receiptMismatch) {
             try fixture.lifecycle.move(owner: owner, receipt: started.payload, to: CGPoint(x: 100, y: 100))
         }
         #expect(fixture.state.postedTypes == [.mouseMoved, .leftMouseDown, .leftMouseUp])

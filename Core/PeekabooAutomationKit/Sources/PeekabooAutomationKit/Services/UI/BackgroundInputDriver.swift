@@ -1,10 +1,56 @@
+import AppKit
 import ApplicationServices
 @preconcurrency import AXorcist
 import CoreGraphics
+import CryptoKit
 import Darwin
 import Foundation
 import os.log
 import PeekabooFoundation
+
+/// 再観測した非秘密欄の本文は MCP 引数にもログにも複製しない。ローカルの逐字入力だけに束縛する。
+public struct IndependentTextInput: Sendable {
+    @TaskLocal public static var current: IndependentTextInput?
+
+    let digest: String
+    let processIdentifier: pid_t
+    let isBackground: @MainActor @Sendable (pid_t) -> Bool
+
+    public init(
+        digest: String,
+        processIdentifier: pid_t,
+        isBackground: @escaping @MainActor @Sendable (pid_t) -> Bool = { pid in
+            guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+            return front.processIdentifier != pid
+        })
+    {
+        self.digest = digest
+        self.processIdentifier = processIdentifier
+        self.isBackground = isBackground
+    }
+
+    @MainActor
+    func validateBackground() throws {
+        guard self.isBackground(self.processIdentifier) else {
+            throw DesktopActionFailure.preDispatchRefusal(
+                reason: .targetUnavailable,
+                message: "The text target is no longer confirmed in the background.")
+        }
+    }
+}
+
+extension IndependentDragInput {
+    @MainActor
+    func requireBackgroundClick(_ pid: pid_t?) throws {
+        try Task.checkCancellation()
+        guard let pid, self.isBackground(pid) else {
+            // ActionInputError.targetUnavailable は座標合成に切り替わるため使わない。
+            throw DesktopActionFailure.preDispatchRefusal(
+                reason: .targetUnavailable,
+                message: "The click target is no longer confirmed in the background.")
+        }
+    }
+}
 
 enum FocusedTextKeyDispatch: Equatable {
     case unsupported
@@ -1013,6 +1059,7 @@ extension BackgroundInputDriver {
                         message: "The focused Accessibility text receiver changed before mutation.")
                 }
                 try Task.checkCancellation()
+                try IndependentTextInput.current?.validateBackground()
                 return alreadySelected
             }
             self.setText = { text, receiver, expectedState in
@@ -1063,7 +1110,9 @@ extension BackgroundInputDriver {
             }
             AXUIElementSetMessagingTimeout(element, 0.05)
             defer { AXUIElementSetMessagingTimeout(element, 0) }
-            guard Element(element).isFocused() == true else {
+            guard Element(element).isFocused() == true,
+                  IndependentTextInput.current == nil || !self.isSecureTextElement(element)
+            else {
                 throw DesktopActionFailure.preDispatchRefusal(
                     reason: .targetUnavailable,
                     message: "The Accessibility text receiver no longer confirms keyboard focus.")
@@ -1163,6 +1212,19 @@ extension BackgroundInputDriver {
         else { return .unsupported }
         let state = try access.state(of: element)
         guard let currentText = state.text else { return .unsupported }
+        if let input = IndependentTextInput.current {
+            // 以後の beforeMutation はこの state を厳密比較する。最初の読み取り自体のずれも拒否する。
+            guard exactWindow?.identity.ownerProcessIdentifier == input.processIdentifier,
+                  let range = state.selection, range.length == 0,
+                  (0...currentText.utf16.count).contains(range.location),
+                  SHA256.hash(data: Data("\(range.location):0:\(currentText)".utf8))
+                      .map({ String(format: "%02x", $0) }).joined() == input.digest
+            else {
+                throw DesktopActionFailure.preDispatchRefusal(
+                    reason: .targetUnavailable,
+                    message: "The observed text or insertion point changed before typing.")
+            }
+        }
         let edit = self.textByReplacingSelection(
             in: currentText, selection: state.selection, replacement: text)
         let valueDispatch = try await access.setText(edit.text, element, state)
@@ -1391,6 +1453,7 @@ extension BackgroundInputDriver {
     static func performPositionalClickAction(
         _ action: PositionalClickAction,
         on element: any AutomationElementRepresenting,
+        targetPID: pid_t? = nil,
         allowsAccessibilityValueDelivery: Bool = true) async throws -> DesktopActionOutcome
     {
         if !allowsAccessibilityValueDelivery, action == .select || action == .focus {
@@ -1398,6 +1461,28 @@ extension BackgroundInputDriver {
                 reason: .operationUnsupported,
                 message: "Targeted click Accessibility-value delivery is disabled.",
                 hint: "Use an allowed Accessibility action or explicitly admit value delivery.")
+        }
+        if let input = IndependentDragInput.current {
+            try input.requireBackgroundClick(targetPID)
+            switch action {
+            case .showMenu:
+                throw DesktopActionFailure.preDispatchRefusal(
+                    reason: .operationUnsupported, message: "Context menus require ordinary input permission.")
+            case .press:
+                // 別スレッドに渡すと実行待ちの間に判定が古くなる。要素指定と同じ同期 AXPress に限定する。
+                do {
+                    try element.performAutomationAction(AXActionNames.kAXPressAction)
+                } catch {
+                    throw InputDeliveryIndeterminateError(
+                        operation: .click,
+                        causeDescription: error.localizedDescription)
+                }
+                return .dispatchedUnverified(
+                    delivery: .init(mechanism: .accessibilityAction, mode: .background),
+                    evidence: .deliveryAccepted)
+            case .focus, .select:
+                break
+            }
         }
         switch action {
         case .press:
@@ -1645,6 +1730,7 @@ extension BackgroundInputDriver {
         return try await self.performPositionalClickAction(
             resolved.action,
             on: resolved.element,
+            targetPID: targetProcessIdentifier,
             allowsAccessibilityValueDelivery: allowsAccessibilityValueDelivery)
     }
 }

@@ -78,6 +78,13 @@ public struct DetectedElements: Sendable, Codable {
 
 /// A detected UI element
 public struct DetectedElement: Sendable, Codable {
+    /// AX 参照は観測プロセスの中だけで有効。保存・Bridge のデータには含めない。
+    private enum CodingKeys: String, CodingKey {
+        case id, type, label, value, bounds, isEnabled, isSelected, attributes
+    }
+
+    var dragRouteProbe: (@MainActor @Sendable (ContinuousClock.Instant) -> Bool)?
+
     /// Opaque identifier returned by element detection.
     public let id: String
 
@@ -146,7 +153,7 @@ public struct DetectedElement: Sendable, Codable {
         var attributes = self.attributes
         attributes["selectedTextRangeLocation"] = range.map { String($0.location) }
         attributes["selectedTextRangeLength"] = range.map { String($0.length) }
-        return Self(
+        var copy = Self(
             id: self.id,
             type: self.type,
             label: self.label,
@@ -155,6 +162,8 @@ public struct DetectedElement: Sendable, Codable {
             isEnabled: self.isEnabled,
             isSelected: self.isSelected,
             attributes: attributes)
+        copy.dragRouteProbe = self.dragRouteProbe
+        return copy
     }
 
     public var isOCRSemanticEvidence: Bool {

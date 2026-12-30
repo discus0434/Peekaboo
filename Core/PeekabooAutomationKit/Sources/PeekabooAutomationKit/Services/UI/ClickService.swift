@@ -212,6 +212,8 @@ public final class ClickService {
                     } else if element.focusedElementIdentity != nil || element.role != originalRole {
                         throw ActionInputError.staleElement
                     }
+                    // 要素照合中にも本人が戻れる。AXPress とフォーカス設定の直前に判定する。
+                    try IndependentDragInput.current?.requireBackgroundClick(targetProcessIdentifier)
                 })
             if let focusedElement = result.focusedElement,
                let exactWindow = captureReceipt.exactWindow
@@ -1413,6 +1415,12 @@ extension ClickService {
                         snapshotId: snapshotID,
                         targetProcessIdentifier: targetProcessIdentifier,
                         targetWindowID: exactTargetWindowID)
+                    // AXShowMenu と右ボタンの合成はどちらも通常の許可が要る。経路選択前に拒否する。
+                    if IndependentDragInput.current != nil, clickType == .right || exactWindowReceipt == nil {
+                        throw DesktopActionFailure.preDispatchRefusal(
+                            reason: .operationUnsupported,
+                            message: "Independent clicks require an exact window and cannot open context menus.")
+                    }
                     let preparedTarget: UIAutomationTarget = if let exactWindowReceipt {
                         try request.automationTarget.refined(to: exactWindowReceipt)
                     } else {
