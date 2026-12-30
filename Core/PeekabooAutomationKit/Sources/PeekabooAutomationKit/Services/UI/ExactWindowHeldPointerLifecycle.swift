@@ -708,6 +708,7 @@ final class ExactWindowHeldPointerLifecycle {
 
     private func watch(token: UUID) async {
         while !Task.isCancelled {
+            let unitsBeforeSleep = self.holds[token]?.dispatchedUnitCount
             do {
                 try await self.watchdogSleeper()
             } catch {
@@ -728,7 +729,10 @@ final class ExactWindowHeldPointerLifecycle {
                 self.signalTerminal(token: token, reason: .expired)
                 return
             }
-            if let reason = self.routeTermination(dispatch) {
+            // 待機中の移動は送出直前に全属性を照合済み。移動直後は AX 応答が滞るため、
+            // 同じ監視周期での重複照会だけを避ける。前面・窓・世代、次の送出前の照合は省かない。
+            let moved = unitsBeforeSleep != hold.dispatchedUnitCount
+            if let reason = self.routeTermination(dispatch, moveValidatedDuringSleep: moved) {
                 self.signalTerminal(token: token, reason: reason)
                 return
             }
@@ -736,17 +740,16 @@ final class ExactWindowHeldPointerLifecycle {
     }
 
     private func routeTermination(
-        _ dispatch: WindowRoutedPointerDriver.HeldPointerDispatch) -> ExactWindowHeldPointerTerminalReason?
+        _ dispatch: WindowRoutedPointerDriver.HeldPointerDispatch,
+        moveValidatedDuringSleep: Bool = false) -> ExactWindowHeldPointerTerminalReason?
     {
         switch self.pointerDriver.heldPointerRouteState(dispatch) {
         case .current:
             // 長押し中は次の移動を待たず、通常の終了経路に解放を任せる。
-            if let input = IndependentDragInput.current,
-               !input.permits(dispatch.receipt.identity.ownerProcessIdentifier)
-            {
-                return .revoked
-            }
-            return nil
+            guard let input = IndependentDragInput.current else { return nil }
+            let pid = dispatch.receipt.identity.ownerProcessIdentifier
+            let allowed = moveValidatedDuringSleep ? input.isBackground(pid) : input.permits(pid)
+            return allowed ? nil : .revoked
         case .windowChanged: return .windowChanged
         case .processGenerationChanged: return .processGenerationChanged
         }

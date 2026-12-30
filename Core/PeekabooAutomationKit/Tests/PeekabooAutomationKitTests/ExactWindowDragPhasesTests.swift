@@ -169,6 +169,30 @@ struct ExactWindowDragPhasesTests {
         #expect(recorder.types == [.mouseMoved, .leftMouseDown, .leftMouseUp])
     }
 
+    @Test
+    func `a pending watch tick does not immediately repeat a validated move probe`() async throws {
+        let recorder = TimelineRecorder()
+        let pending = DragPhaseGate()
+        let resume = DragPhaseGate()
+        let fixture = try DragPhaseFixture(recorder: recorder, pendingTick: pending, nextTick: resume)
+        var tab = DetectedElement(id: "A", type: .radioButton, bounds: .zero, isSelected: true)
+        let expected = DragRouteIdentity(
+            frame: tab.bounds, role: "AXRadioButton", title: "A", label: nil, identifier: nil,
+            selected: true, focused: true)
+        tab.dragRouteProbe = expected.probe { _ in
+            // 最初の移動と重なった監視だけ応答できない。次の送出前の照合は必須。
+            if recorder.types.count == 3, !recorder.nextTickStarted { return nil }
+            return expected
+        }
+        let input = IndependentDragInput(isBackground: { _ in true }, posted: { recorder.samples.append($0) })
+        try await IndependentDragInput.$current.withValue(input.binding(IndependentDragRoute(elements: [tab]))) {
+            _ = try await fixture.lifecycle.drag(request: fixture.request(phases: .none), boundTo: nil)
+        }
+        #expect(recorder.nextTickStarted)
+        #expect(recorder.types.filter { $0 == .leftMouseDragged }.count == 5)
+        #expect(recorder.types.filter { $0 == .leftMouseUp }.count == 1)
+    }
+
     @Test(arguments: ["hold", "move", "focus", "lost", "unchanged"])
     func `selected tab stays pinned even when PID and window stay unchanged`(change: String) async throws {
         let recorder = TimelineRecorder()
@@ -390,6 +414,8 @@ private final class TimelineRecorder {
     }
 
     var cancelCaller: (() -> Void)?
+    var pendingTickDelivered = false
+    var nextTickStarted = false
     var sleepInterrupted = false
     var preparing: CGEventType?
     var samples: [IndependentDragInput.Sample] = []
@@ -452,6 +478,8 @@ private struct DragPhaseFixture {
         gate: DragPhaseGate? = nil,
         primerGate: DragPhaseGate? = nil,
         watchdogGate: DragPhaseGate? = nil,
+        pendingTick: DragPhaseGate? = nil,
+        nextTick: DragPhaseGate? = nil,
         cancelAtMove: Int? = nil,
         generationLimit: Int = .max) throws
     {
@@ -489,6 +517,8 @@ private struct DragPhaseFixture {
                 recorder.post(event)
                 if event.type == .leftMouseUp {
                     watchdogGate?.open()
+                    pendingTick?.open()
+                    nextTick?.open()
                 }
             },
             resolveTransport: { _ in .publicCGEvent },
@@ -503,9 +533,26 @@ private struct DragPhaseFixture {
             processStartIdentityProvider: { pid in pid == 55001 ? 9 : 77 },
             now: { now },
             monotonicNow: { monotonic },
-            watchdogSleeper: { try await Task.sleep(for: .milliseconds(2)) },
+            watchdogSleeper: {
+                if let pendingTick, let nextTick {
+                    if !recorder.pendingTickDelivered {
+                        await pendingTick.enter()
+                        try Task.checkCancellation()
+                        recorder.pendingTickDelivered = true
+                        return
+                    }
+                    recorder.nextTickStarted = true
+                    nextTick.open()
+                }
+                try await Task.sleep(for: .milliseconds(2))
+            },
             dragSleeper: { duration in
                 recorder.sleep(duration)
+                if recorder.types.count == 3, let pendingTick, let nextTick {
+                    pendingTick.open()
+                    await nextTick.enter()
+                    try Task.checkCancellation()
+                }
                 if let watchdogGate {
                     // up が届くまで進めず、所要時間ではなく待機タスク自身の取消状態を調べる。
                     await watchdogGate.enter()
