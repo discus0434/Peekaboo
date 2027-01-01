@@ -39,7 +39,12 @@ enum BackgroundWindowChromeReader {
             return values as? [AXUIElement]
         }
 
-        var windowID: (AXUIElement) -> Int? = { AXWindowIDResolver.windowID(of: $0).map(Int.init) }
+        var windowID: (AXUIElement) -> (error: AXError, id: Int) = { element in
+            var id: CGWindowID = 0
+            let error = AXWindowIDResolver.copyWindowID(element, into: &id)
+            return (error, Int(id))
+        }
+
         var processID: (AXUIElement) -> pid_t? = { element in
             var pid: pid_t = 0
             return AXUIElementGetPid(element, &pid) == .success ? pid : nil
@@ -154,7 +159,9 @@ enum BackgroundWindowChromeReader {
                 visited.append(node)
                 let controlIndex = controlReferences.firstIndex { CFEqual($0, element) }
                 try self.validateOwner(
-                    element, allowsAuxiliaryWindow: node.exclusion != nil && controlIndex == nil)
+                    element,
+                    owningWindow: node.exclusion == nil && !CFEqual(element, window) ? window : nil,
+                    allowsAuxiliaryWindow: node.exclusion != nil && controlIndex == nil)
                 let role = try self.string(kAXRoleAttribute, of: element)
                 guard role != kAXSheetRole, role != "AXDialog",
                       CFEqual(element, window) || role != kAXWindowRole
@@ -231,14 +238,18 @@ enum BackgroundWindowChromeReader {
             }
         }
 
-        private func validateOwner(_ element: AXUIElement, allowsAuxiliaryWindow: Bool = false) throws {
+        private func validateOwner(
+            _ element: AXUIElement,
+            owningWindow: AXUIElement? = nil,
+            allowsAuxiliaryWindow: Bool = false) throws
+        {
             let pid = try self.call(element) {
                 guard let pid = self.access.processID(element) else {
                     throw Self.refusal("The native element process ID could not be read.")
                 }
                 return pid
             }
-            let windowID = try self.windowID(element)
+            let windowID = try self.windowID(element, owningWindow: owningWindow)
             guard pid == self.target.identity.ownerProcessIdentifier, windowID > 0,
                   allowsAuxiliaryWindow || windowID == self.target.identity.windowID
             else { throw Self.refusal("The native element process or window owner does not match.") }
@@ -283,13 +294,21 @@ enum BackgroundWindowChromeReader {
             return window
         }
 
-        private func windowID(_ element: AXUIElement) throws -> Int {
-            try self.call(element) {
-                guard let result = self.access.windowID(element) else {
-                    throw Self.refusal("The native window ID could not be read.")
-                }
-                return result
+        private func windowID(_ element: AXUIElement, owningWindow: AXUIElement? = nil) throws -> Int {
+            let result = try self.call(element) { self.access.windowID(element) }
+            if result.error == .success {
+                return result.id
             }
+            // A child may not support direct ID lookup. Only re-read the ID from its verified AXWindow;
+            // never substitute that link for a window root, an excluded control subtree, or a failed AX transport.
+            guard result.error == .illegalArgument, let owningWindow else {
+                throw Self.refusal("The native window ID could not be read.")
+            }
+            let linked = try self.element(kAXWindowAttribute, of: element)
+            guard CFEqual(linked, owningWindow) else {
+                throw Self.refusal("The native element's AXWindow differs from the retained window.")
+            }
+            return try self.windowID(linked)
         }
 
         private func children(_ element: AXUIElement) throws -> [AXUIElement] {
