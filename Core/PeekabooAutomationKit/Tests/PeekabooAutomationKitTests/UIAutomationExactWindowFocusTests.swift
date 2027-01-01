@@ -545,7 +545,9 @@ final class UIAutomationExactWindowFocusTests: XCTestCase {
                 expectedFocusedElement: expected)
             XCTFail("Expected internal key-window mismatch to fail closed")
         } catch let PeekabooError.invalidInput(message) {
-            XCTAssertTrue(message.contains("target"), message)
+            XCTAssertTrue(
+                message.contains("Exact-window keyboard focus is not on the target window at dispatch"),
+                message)
         }
     }
 

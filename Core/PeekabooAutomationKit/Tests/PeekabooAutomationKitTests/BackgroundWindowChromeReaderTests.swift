@@ -5,6 +5,62 @@ import Testing
 @testable import PeekabooAutomationKit
 
 struct BackgroundWindowChromeReaderTests {
+    private enum OwnerCase: CaseIterable {
+        case verified, sibling, missing, malformed, timeout, zero, conflicting, wrongPID, rootFailure, changedID
+    }
+
+    @Test(arguments: OwnerCase.allCases)
+    private func `only the retained AXWindow proves ownership for an unsupported child`(scenario: OwnerCase) throws {
+        let fixture = Fixture()
+        var access = fixture.access()
+        let read = access.attribute
+        access.attribute = { element, name in
+            if CFEqual(element, fixture.nodes[5]), name == kAXWindowAttribute {
+                switch scenario {
+                case .sibling: return (.success, AXUIElementCreateApplication(9999))
+                case .missing: return (.noValue, nil)
+                case .malformed: return (.success, "window" as CFString)
+                default: return (.success, fixture.nodes[0])
+                }
+            }
+            return read(element, name)
+        }
+        var childRead = false
+        access.windowID = { element in
+            if CFEqual(element, fixture.nodes[5]) {
+                childRead = true
+                switch scenario {
+                case .timeout: return (.cannotComplete, 0)
+                case .zero: return (.success, 0)
+                case .conflicting: return (.success, 200)
+                default: return (.illegalArgument, 0)
+                }
+            }
+            if CFEqual(element, fixture.nodes[0]) {
+                if scenario == .rootFailure {
+                    return (.illegalArgument, 0)
+                }
+                if scenario == .changedID, childRead {
+                    return (.success, 200)
+                }
+            }
+            return (.success, 100)
+        }
+        if scenario == .wrongPID {
+            access.processID = { CFEqual($0, fixture.nodes[5]) ? 99 : 8100 }
+        }
+        let target = try fixture.target()
+        if scenario == .verified {
+            let admission = try BackgroundWindowChromeReader.read(target: target, access: access)
+            #expect(CFEqual(admission.window.element, fixture.nodes[0]))
+            _ = try BackgroundWindowChromeReader.read(target: target, retained: admission, access: access)
+        } else {
+            #expect(throws: DesktopActionFailure.self) {
+                try BackgroundWindowChromeReader.read(target: target, access: access)
+            }
+        }
+    }
+
     @Test(arguments: [kAXFocusedWindowAttribute, kAXMainWindowAttribute])
     func `empty inventory resolves verified focused or main window chrome`(attribute: String) throws {
         let fixture = Fixture()
@@ -41,7 +97,7 @@ struct BackgroundWindowChromeReaderTests {
         if wrongOwner {
             access.processID = { _ in 99 }
         } else {
-            access.windowID = { _ in 99 }
+            access.windowID = { _ in (.success, 99) }
         }
 
         #expect(throws: DesktopActionFailure.self) {
@@ -52,7 +108,7 @@ struct BackgroundWindowChromeReaderTests {
     private enum AuxiliaryScenario: CaseIterable {
         case contained, leafEscapes, intermediateEscapes, wrongPID, missingWindowID, zeroWindowID
         case sheet, dialogWindow, malformedFrame, incompleteChildren, noncanonicalButton, foreignControl
-        case ordinaryAliasFirst, restrictedAliasFirst, secondControlOrigin
+        case ordinaryAliasFirst, restrictedAliasFirst, secondControlOrigin, illegalArgumentWithWindowLink
     }
 
     @Test(arguments: AuxiliaryScenario.allCases)
@@ -170,7 +226,7 @@ struct BackgroundWindowChromeReaderTests {
         var access = fixture.access()
         switch failure {
         case 0: access.processID = { _ in 99 }
-        case 1: access.windowID = { _ in 99 }
+        case 1: access.windowID = { _ in (.success, 99) }
         case 2: access.hit = { _, _ in fixture.nodes[4] }
         case 3: access.windowIsCurrent = { _ in false }
         default:
@@ -337,6 +393,8 @@ struct BackgroundWindowChromeReaderTests {
                 frame = fixture.frames[5]
             }
             switch name {
+            case kAXWindowAttribute where isAuxiliary && scenario == .illegalArgumentWithWindowLink:
+                return (.success, fixture.nodes[0])
             case kAXRoleAttribute:
                 let role = isAuxiliary && scenario == .sheet ? kAXSheetRole :
                     (isAuxiliary && scenario == .dialogWindow ? kAXWindowRole : kAXGroupRole)
@@ -378,13 +436,10 @@ struct BackgroundWindowChromeReaderTests {
         }
         access.windowID = { element in
             if CFEqual(element, zoom), scenario == .foreignControl {
-                return 200
+                return (.success, 200)
             }
             if CFEqual(element, auxiliary) {
-                if scenario == .missingWindowID {
-                    return nil
-                }
-                return scenario == .zeroWindowID ? 0 : 200
+                return self.auxiliaryWindowID(scenario)
             }
             return windowID(element)
         }
@@ -395,6 +450,15 @@ struct BackgroundWindowChromeReaderTests {
             return processID(element)
         }
         return access
+    }
+
+    private func auxiliaryWindowID(_ scenario: AuxiliaryScenario) -> (error: AXError, id: Int) {
+        switch scenario {
+        case .illegalArgumentWithWindowLink: (.illegalArgument, 0)
+        case .missingWindowID: (.failure, 0)
+        case .zeroWindowID: (.success, 0)
+        default: (.success, 200)
+        }
     }
 
     private func auxiliaryChildCount(
@@ -493,7 +557,7 @@ struct BackgroundWindowChromeReaderTests {
                 names: { _ in [kAXTitleUIElementAttribute, "AXProxy", "AXFullScreenButton", "AXToolbarButton"] },
                 childCount: { CFEqual($0, self.nodes[0]) ? 5 : 0 },
                 children: { _, _ in Array(self.nodes.dropFirst()) },
-                windowID: { _ in 100 },
+                windowID: { _ in (.success, 100) },
                 processID: { _ in 8100 },
                 hit: { _, _ in self.nodes[0] },
                 setTimeout: { _, _ in .success },
